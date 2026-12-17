@@ -141,7 +141,8 @@ class Giveaways(commands.Cog):
             except discord.HTTPException:
                 pass
 
-    @app_commands.command(description="Pick new winners for an ended giveaway (admin)")
+    @app_commands.command(name="giveawayreroll", description="Pick new winners for an ended giveaway (admin)")
+    @app_commands.rename(message_id="message")
     @admin_only()
     async def giveaway_reroll(self, interaction: discord.Interaction, message_id: str):
         if not (message_id.isdigit() and len(message_id) < 20):

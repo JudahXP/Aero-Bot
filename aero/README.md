@@ -7,7 +7,7 @@ Discord bot for a creator community and the **Outlast** Minecraft competition. P
 2. **Bot** tab: **Reset Token** and copy it. Under *Privileged Gateway Intents* enable
    **Server Members Intent** and **Message Content Intent**.
 3. **OAuth2 > URL Generator**: scopes `bot` and `applications.commands`. Permissions: View Channels,
-   Send Messages, Send Messages in Threads, Create Public Threads, Create Private Threads, Manage Threads,
+   Send Messages, Send Polls, Send Messages in Threads, Create Public Threads, Create Private Threads, Manage Threads,
    Embed Links, Read Message History, Manage Messages, Manage Roles, Manage Channels, Kick Members,
    Ban Members, Moderate Members, Connect, Mention Everyone. Open the URL and invite the bot.
 4. In **Server Settings > Roles**, drag Aero's role **above** every role it assigns or moderates.
@@ -34,21 +34,47 @@ pip install -r requirements.txt
 cp .env.example .env               # Windows: copy .env.example .env
 # fill in .env
 python tests/smoke_test.py         # offline self-check
+python -m unittest discover -s tests
 python bot.py
 ```
 Edit `data/server_rules.md` and `data/outlast_context.md`; `/ask` only answers from these and the FAQ.
 Add bad domains to `data/scam_domains.txt` (restart to reload).
 
 ## 5. First-time setup in Discord
-Run `/roles`, `/ticket_panel`, `/outlast apply_panel` in the channels where those panels belong,
-add entries with `/faq_add`, then `/outlast season_start`.
+Run `/roles`, `/ticketpanel`, `/outlast applypanel` in the channels where those panels belong,
+add entries with `/faqadd`, then `/outlast seasonstart`.
+
+## Community polls
+An admin runs `/poll setup` and picks a text channel where Aero can view, send messages and send polls.
+The first vote posts on the next minute check. Each native Discord poll lasts 72 hours.
+Aero saves the schedule in SQLite. Keep one bot instance running and persist the database across deploys.
+After downtime Aero posts at most one overdue poll. Moving channels keeps the next scheduled time.
+
+- `/poll status` shows the channel, latest poll, next attempt and any delivery issue.
+- `/poll pause` stops future posts. Use `/poll setup` to resume.
+- Gemini receives the last six poll questions to avoid repeats. If the key is missing, the service fails
+  or the output fails validation, Aero picks a built-in question. Votes and chat history stay out of the prompt.
+
+## FAQ and announcements
+Set `QNA_REVIEW_CHANNEL_ID` to a staff-only channel. If Gemini is offline or uncertain, `/ask` routes
+unmatched questions there. Answering saves the FAQ, replaces the pending card and attempts a DM.
+Dismissal closes the card without adding an entry. Use `/faqremove` to remove an entry.
+
+Use `/embed` for manual posts or supply a `brief` to send notes to Gemini. The draft is private.
+Select **Edit announcement**, review the text and submit the form to post in the chosen channel.
+
+## Upgrading
+Back up the database and keep your existing environment settings. Restart Aero to sync slash commands.
+The renamed commands are `/faqadd`, `/faqremove`, `/ticketpanel`, `/giveawayreroll`,
+`/outlast applypanel`, `/outlast seasonstart` and `/outlast useadvantage`.
+Review any custom Discord command permissions after syncing.
 
 ## Running an Outlast season
 1. Players apply; admins press **Accept**, **Waitlist** or **Deny**.
 2. `/outlast episode` posts the Bottom-2 vote (duration like `24h`). One Discord vote each, final.
 3. When it closes, run `/outlast tally`, combine it with your Google Form results yourself, then
    `/outlast eliminate`.
-4. `/outlast crown` ends the season and rolls the winner's advantage. `/outlast use_advantage` spends it.
+4. `/outlast crown` ends the season and rolls the winner's advantage. `/outlast useadvantage` spends it.
 
 `OUTLAST_VOTE_MODE` sets whether a vote means **eliminate** (default) or **save**. Word your form to match.
 
@@ -70,7 +96,7 @@ add entries with `/faq_add`, then `/outlast season_start`.
 ```
 bot.py  config.py
 utils/  db, embeds, ui (errors), checks, helpers, gemini
-cogs/   youtube, outlast, faq_ai, leveling, roles, moderation, embeds, tickets, giveaways, onboarding, stats
+cogs/   youtube, outlast, faq_ai, leveling, roles, moderation, embeds, tickets, giveaways, onboarding, stats, polls
 data/   rules, Outlast context, scam blocklist
 tests/  smoke_test.py
 ```

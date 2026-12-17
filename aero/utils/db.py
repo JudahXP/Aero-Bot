@@ -172,11 +172,20 @@ class Database:
                               guild_id, user_id)
 
     # ── FAQ ──────────────────────────────────────────────────
-    async def upsert_faq(self, question: str, normalized: str, answer: str, author: int) -> None:
-        await self.execute(
-            "INSERT INTO faq (question,normalized,answer,created_by,created_at) VALUES (?,?,?,?,?) "
-            "ON CONFLICT(normalized) DO UPDATE SET question=excluded.question, answer=excluded.answer",
-            question, normalized, answer, author, time.time())
+    async def upsert_faq(self, question: str, normalized: str, answer: str, author: int,
+                         *, review_id: int | None = None) -> bool:
+        async with self.transaction() as db:
+            if review_id is not None:
+                claim = await db.execute(
+                    "UPDATE qna_reviews SET status='answered' WHERE id=? AND status='pending'", (review_id,))
+                if not claim.rowcount:
+                    return False
+            await db.execute(
+                "INSERT INTO faq (question,normalized,answer,created_by,created_at) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(normalized) DO UPDATE SET question=excluded.question, answer=excluded.answer, "
+                "created_by=excluded.created_by, created_at=excluded.created_at",
+                (question, normalized, answer, author, time.time()))
+            return True
 
     async def search_faq(self, text: str = "", limit: int = 25) -> list:
         return await self.all("SELECT * FROM faq WHERE instr(lower(question), lower(?)) > 0 OR ?='' "
