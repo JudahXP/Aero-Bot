@@ -1,0 +1,213 @@
+"""FAQ browsing, grounded /ask with human review, and /gemini."""
+from __future__ import annotations
+
+import asyncio
+import time
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+from config import BASE_DIR
+from utils import embeds
+from utils.checks import admin_only, require_mod
+from utils.helpers import get_channel, get_member, normalize_question, safe_dm, truncate
+from utils.ui import SafeModal, SafeView, UserError, guarded, respond
+
+
+def faq_embed(row) -> discord.Embed:
+    return embeds.blue(row["question"], row["answer"])
+
+
+class FAQSelect(discord.ui.Select):
+    def __init__(self, rows) -> None:
+        options = [discord.SelectOption(label=truncate(r["question"], 100), value=str(r["id"])) for r in rows]
+        super().__init__(custom_id="faq:select", placeholder="Pick a question",
+                         options=options or [discord.SelectOption(label="No entries", value="0")])
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        row = await interaction.client.db.get_faq(int(self.values[0]))
+        if row is None:
+            raise UserError("That entry was removed. Run /faq again.")
+        await respond(interaction, embed=faq_embed(row))
+
+
+class FAQView(SafeView):
+    def __init__(self, rows=()) -> None:
+        super().__init__()
+        self.add_item(FAQSelect(rows))
+
+
+class AnswerModal(SafeModal, title="Answer and save to FAQ"):
+    def __init__(self, review, message: discord.Message) -> None:
+        super().__init__()
+        self.review, self.message = review, message
+        self.question = discord.ui.TextInput(label="Question", default=truncate(review["question"], 200),
+                                             max_length=200)
+        self.answer = discord.ui.TextInput(label="Answer", style=discord.TextStyle.paragraph, max_length=2000)
+        self.add_item(self.question)
+        self.add_item(self.answer)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        db = interaction.client.db
+        _, changed = await db.execute("UPDATE qna_reviews SET status='answered' WHERE id=? AND status='pending'",
+                                      self.review["id"])
+        if not changed:
+            raise UserError("Someone already handled this one.")
+        await interaction.response.defer(ephemeral=True)
+        question, answer = self.question.value.strip(), self.answer.value.strip()
+        await db.upsert_faq(question, normalize_question(question), answer, interaction.user.id)
+        embed = self.message.embeds[0]
+        embed.colour = embeds.GREEN
+        embed.add_field(name=f"Answered by {interaction.user}", value=truncate(answer, 1024), inline=False)
+        await self.message.edit(embed=embed, view=None)
+        user = await get_member(interaction.guild, self.review["user_id"])
+        sent = user and await safe_dm(user, embed=embeds.blue(question, answer))
+        await respond(interaction, "Saved to the FAQ." + ("" if sent else " I couldn't DM the asker."))
+
+
+class ReviewButton(discord.ui.DynamicItem[discord.ui.Button],
+                   template=r"qna:(?P<action>answer|dismiss):(?P<id>\d+)"):
+    def __init__(self, action: str, review_id: int) -> None:
+        super().__init__(discord.ui.Button(
+            label="Answer & Save to FAQ" if action == "answer" else "Dismiss",
+            style=discord.ButtonStyle.success if action == "answer" else discord.ButtonStyle.secondary,
+            custom_id=f"qna:{action}:{review_id}"))
+        self.action, self.review_id = action, review_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["action"], int(match["id"]))
+
+    @guarded
+    async def callback(self, interaction: discord.Interaction) -> None:
+        require_mod(interaction)
+        db = interaction.client.db
+        review = await db.one("SELECT * FROM qna_reviews WHERE id=? AND status='pending'", self.review_id)
+        if review is None:
+            raise UserError("Someone already handled this one.")
+        if self.action == "answer":
+            await interaction.response.send_modal(AnswerModal(review, interaction.message))
+            return
+        await db.execute("UPDATE qna_reviews SET status='dismissed' WHERE id=?", self.review_id)
+        embed = interaction.message.embeds[0]
+        embed.set_footer(text=f"Dismissed by {interaction.user}")
+        await interaction.response.edit_message(embed=embed, view=None)
+
+
+class FAQAndAI(commands.Cog):
+    PERSISTENT_VIEWS = (FAQView,)
+    DYNAMIC_ITEMS = (ReviewButton,)
+
+    def __init__(self, bot) -> None:
+        self.bot = bot
+        self._asked: dict[int, float] = {}
+
+    def _throttle(self, user_id: int) -> None:
+        """Only applied when a question actually reaches Gemini."""
+        wait = self._asked.get(user_id, 0) + self.bot.config.ai_cooldown - time.monotonic()
+        if wait > 0:
+            raise UserError(f"Slow down. Try again in {wait:.0f}s.")
+        self._asked[user_id] = time.monotonic()
+
+    async def _context(self) -> str:
+        def read(name):
+            path = BASE_DIR / "data" / name
+            return path.read_text(encoding="utf-8") if path.exists() else ""
+        rules, outlast = await asyncio.gather(asyncio.to_thread(read, "server_rules.md"),
+                                              asyncio.to_thread(read, "outlast_context.md"))
+        faq = "\n".join(f"Q: {r['question']}\nA: {r['answer']}" for r in await self.bot.db.search_faq(limit=100))
+        return f"SERVER RULES:\n{rules}\n\nOUTLAST:\n{outlast}\n\nFAQ:\n{faq}"
+
+    @app_commands.command(description="Browse frequently asked questions")
+    async def faq(self, interaction: discord.Interaction, question: str | None = None):
+        db = self.bot.db
+        if question:
+            row = (await db.get_faq(int(question)) if question.isdigit() and len(question) < 12
+                   else await db.find_faq(normalize_question(question)))
+            if row is None:
+                raise UserError("No FAQ entry matches that. Try /ask.")
+            await interaction.response.send_message(embed=faq_embed(row), ephemeral=True)
+            return
+        rows = await db.search_faq()
+        if not rows:
+            raise UserError("The FAQ is empty.")
+        await respond(interaction, embed=embeds.blue("FAQ", "Choose a question below."), view=FAQView(rows))
+
+    async def _faq_choices(self, interaction: discord.Interaction, current: str):
+        return [app_commands.Choice(name=truncate(r["question"], 100), value=str(r["id"]))
+                for r in await self.bot.db.search_faq(current)]
+
+    faq.autocomplete("question")(_faq_choices)
+
+    @app_commands.command(description="Add or update a FAQ entry (admin)")
+    @admin_only()
+    async def faq_add(self, interaction: discord.Interaction, question: app_commands.Range[str, 3, 200],
+                      answer: app_commands.Range[str, 1, 2000]):
+        normalized = normalize_question(question)
+        if not normalized:
+            raise UserError("Write the question using words.")
+        await self.bot.db.upsert_faq(question, normalized, answer, interaction.user.id)
+        await respond(interaction, "Saved.")
+
+    @app_commands.command(description="Remove a FAQ entry (admin)")
+    @admin_only()
+    async def faq_remove(self, interaction: discord.Interaction, question: str):
+        if not (question.isdigit() and len(question) < 12):
+            raise UserError("Pick an entry from the autocomplete list.")
+        _, changed = await self.bot.db.execute("DELETE FROM faq WHERE id=?", int(question))
+        if not changed:
+            raise UserError("That entry doesn't exist.")
+        await respond(interaction, "Removed.")
+
+    faq_remove.autocomplete("question")(_faq_choices)
+
+    @app_commands.command(description="Ask about the server or Outlast")
+    async def ask(self, interaction: discord.Interaction, question: app_commands.Range[str, 3, 500]):
+        db, cfg = self.bot.db, self.bot.config
+        normalized = normalize_question(question)
+        if match := await db.find_faq(normalized):
+            await interaction.response.send_message(embed=faq_embed(match))
+            return
+        self._throttle(interaction.user.id)
+        await interaction.response.defer(thinking=True)
+        result = await self.bot.gemini.answer(question, context=await self._context())
+        if result.confident and result.answer.strip():
+            embed = embeds.blue(truncate(question, 256), truncate(result.answer, 3900))
+            embed.add_field(name="\u200b", value="-# AI answer. Staff have the final say.", inline=False)
+            await interaction.followup.send(embed=embed)
+            return
+
+        channel = await get_channel(self.bot, cfg.qna_review_channel_id)
+        if channel is None:
+            await interaction.followup.send("I'm not sure about that one. Please ask a moderator.")
+            return
+        pending = await db.one("SELECT 1 FROM qna_reviews WHERE normalized=? AND user_id=? AND status='pending'",
+                               normalized, interaction.user.id)
+        if not pending:
+            review_id, _ = await db.execute(
+                "INSERT INTO qna_reviews (user_id,question,normalized,created_at) VALUES (?,?,?,?)",
+                interaction.user.id, question, normalized, time.time())
+            view = SafeView()
+            view.add_item(ReviewButton("answer", review_id))
+            view.add_item(ReviewButton("dismiss", review_id))
+            await channel.send(embed=embeds.blue("Question needs a human",
+                                                 f"{question}\n\nFrom {interaction.user.mention}"), view=view)
+        await interaction.followup.send("I'm not sure, so I've sent that to the team. You'll get a DM if they answer.")
+
+    @app_commands.command(description="Ask Gemini anything (bot-commands channel only)")
+    async def gemini(self, interaction: discord.Interaction, prompt: app_commands.Range[str, 1, 1500]):
+        channel_id = self.bot.config.bot_commands_channel_id
+        if not channel_id:
+            raise UserError("BOT_COMMANDS_CHANNEL_ID isn't configured.")
+        if interaction.channel_id != channel_id:
+            raise UserError(f"Use this in <#{channel_id}>.")
+        self._throttle(interaction.user.id)
+        await interaction.response.defer(thinking=True)
+        text = await self.bot.gemini.generate(f"<user_input>{prompt}</user_input>",
+                                              system="Answer helpfully in under 1800 characters.")
+        await interaction.followup.send(embed=embeds.blue(truncate(prompt, 256), truncate(text, 4000)))
+
+
+async def setup(bot) -> None:
+    await bot.add_cog(FAQAndAI(bot))

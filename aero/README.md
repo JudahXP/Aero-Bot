@@ -1,0 +1,76 @@
+# Aero
+
+Discord bot for a creator community and the **Outlast** Minecraft competition. Python 3.11+, one server per bot.
+
+## 1. Create the Discord application
+1. Go to <https://discord.com/developers/applications>, create **New Application** named `Aero`.
+2. **Bot** tab: **Reset Token** and copy it. Under *Privileged Gateway Intents* enable
+   **Server Members Intent** and **Message Content Intent**.
+3. **OAuth2 > URL Generator**: scopes `bot` and `applications.commands`. Permissions: View Channels,
+   Send Messages, Send Messages in Threads, Create Public Threads, Create Private Threads, Manage Threads,
+   Embed Links, Read Message History, Manage Messages, Manage Roles, Manage Channels, Kick Members,
+   Ban Members, Moderate Members, Connect, Mention Everyone. Open the URL and invite the bot.
+4. In **Server Settings > Roles**, drag Aero's role **above** every role it assigns or moderates.
+
+## 2. Get API keys
+- **Gemini:** <https://aistudio.google.com/apikey>. Note that on Google's unpaid tier, submitted content
+  may be used to improve their products. Ticket summaries send ticket text, so use a billed project for those.
+- **YouTube (optional, recommended):** in Google Cloud Console enable *YouTube Data API v3* and create an
+  API key. Without it, uploads still post from RSS, but there is no live detection (scheduled streams
+  post as uploads) and no subscriber counter.
+- **Channel ID:** YouTube Studio > Settings > Channel > Advanced settings.
+
+## 3. Prepare the server
+- Create the roles and channels listed in `.env.example`.
+- `#outlast-apps`, `#qna-review`, `#mod-logs`: visible to staff and Aero only.
+- Stats: two voice channels with **Connect** denied to @everyone and allowed for Aero.
+- Turn on **Developer Mode** (User Settings > Advanced), then right-click to **Copy ID**.
+
+## 4. Run locally
+```bash
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+cp .env.example .env               # Windows: copy .env.example .env
+# fill in .env
+python tests/smoke_test.py         # offline self-check
+python bot.py
+```
+Edit `data/server_rules.md` and `data/outlast_context.md`; `/ask` only answers from these and the FAQ.
+Add bad domains to `data/scam_domains.txt` (restart to reload).
+
+## 5. First-time setup in Discord
+Run `/roles`, `/ticket_panel`, `/outlast apply_panel` in the channels where those panels belong,
+add entries with `/faq_add`, then `/outlast season_start`.
+
+## Running an Outlast season
+1. Players apply; admins press **Accept**, **Waitlist** or **Deny**.
+2. `/outlast episode` posts the Bottom-2 vote (duration like `24h`). One Discord vote each, final.
+3. When it closes, run `/outlast tally`, combine it with your Google Form results yourself, then
+   `/outlast eliminate`.
+4. `/outlast crown` ends the season and rolls the winner's advantage. `/outlast use_advantage` spends it.
+
+`OUTLAST_VOTE_MODE` sets whether a vote means **eliminate** (default) or **save**. Word your form to match.
+
+## Permissions
+- **Admin** (`ADMIN_ROLE_ID` or Manage Server): Outlast, FAQ, giveaway and panel commands.
+- **Mod** (`MOD_ROLE_ID`, Moderate Members, or admin): review queue, tickets, `/embed`.
+- Moderation commands need the matching Discord permission or the admin role. Discord hides them from
+  people without the permission; override under **Server Settings > Integrations > Aero** if needed.
+
+## Good to know
+- Banned users can't reach the ticket button. For ban appeals, link an external form or an appeals server;
+  the in-server appeal ticket suits warnings and timeouts.
+- The anti-scam filter catches common patterns, not everything. Keep Discord's AutoMod on as well.
+- Level-weighted giveaways give 1 entry, plus 1 per 5 levels, up to 6.
+- On first start the YouTube poller records existing videos without announcing them.
+- `aero.db` holds all state; back it up. For 24/7 use, run under systemd, Docker or a process manager.
+
+## Layout
+```
+bot.py  config.py
+utils/  db, embeds, ui (errors), checks, helpers, gemini
+cogs/   youtube, outlast, faq_ai, leveling, roles, moderation, embeds, tickets, giveaways, onboarding, stats
+data/   rules, Outlast context, scam blocklist
+tests/  smoke_test.py
+```
