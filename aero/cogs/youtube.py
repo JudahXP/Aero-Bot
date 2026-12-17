@@ -9,7 +9,7 @@ import feedparser
 from discord.ext import commands, tasks
 
 from utils import embeds
-from utils.helpers import get_channel, truncate
+from utils.helpers import get_channel, truncate, role_ping
 
 log = logging.getLogger("aero.youtube")
 FEED = "https://www.youtube.com/feeds/videos.xml"
@@ -19,7 +19,6 @@ API = "https://www.googleapis.com/youtube/v3"
 class YouTube(commands.Cog):
     def __init__(self, bot) -> None:
         self.bot = bot
-        self._status_failures = 0
 
     async def cog_load(self) -> None:
         if self.bot.config.youtube_channel_id:
@@ -76,8 +75,7 @@ class YouTube(commands.Cog):
         embed.url = url
         embed.set_image(url=f"https://i.ytimg.com/vi/{video['id']}/hqdefault.jpg")
         role_id = cfg.streams_role_id if live else cfg.uploads_role_id
-        message = await channel.send(content=f"<@&{role_id}>" if role_id else None, embed=embed,
-                                     allowed_mentions=discord.AllowedMentions(roles=True))
+        message = await channel.send(embed=embed, **role_ping(role_id))
         try:
             await message.create_thread(name=truncate(video["title"], 100), auto_archive_duration=4320)
         except (discord.HTTPException, ValueError):
@@ -89,27 +87,19 @@ class YouTube(commands.Cog):
         videos = await self.fetch_videos()
         if not videos:
             return
-        try:
-            status = await self.live_status([v["id"] for v in videos])
-            self._status_failures = 0
-        except Exception as exc:  # noqa: BLE001
-            # Wait out blips, but a bad key or spent quota must not silence uploads forever.
-            self._status_failures += 1
-            log.warning("Live status check failed (%d in a row): %s", self._status_failures, exc)
-            if self._status_failures < 3:
-                return
-            status = {}
+        status = await self.live_status([v["id"] for v in videos])
+        # Never ping uploads for a scheduled stream when the API is unavailable.
+        checking = self.bot.config.youtube_api_key and self.bot.config.live_check_enabled
         key = f"yt:{self.bot.config.youtube_channel_id}"
         state = await db.get_state(key)
-        if state is None:  # first run: remember what exists, post nothing
-            await db.set_state(key, {"seen": [v["id"] for v in videos], "live": [
-                i for i, s in status.items() if s == "live"]})
+        if state is None:  # Baseline old uploads, but announce an active broadcast.
+            state = {"seen": [v["id"] for v in videos], "live": []}
+            await db.set_state(key, state)
             await db.set_state("last_video_id", videos[0]["id"])
-            return
 
         for video in reversed(videos):  # oldest first
             vid, kind = video["id"], status.get(video["id"], "none")
-            if kind == "upcoming":
+            if kind == "upcoming" or (checking and vid not in status):
                 continue  # announce once it goes live
             is_live = kind == "live"
             if vid in (state["live"] if is_live else state["seen"]):

@@ -41,8 +41,37 @@ Edit `data/server_rules.md` and `data/outlast_context.md`; `/ask` only answers f
 Add bad domains to `data/scam_domains.txt` (restart to reload).
 
 ## 5. First-time setup in Discord
-Run `/roles`, `/ticketpanel`, `/outlast applypanel` in the channels where those panels belong,
-add entries with `/faqadd`, then `/outlast seasonstart`.
+Run `/roles` and `/ticketpanel` where those panels belong. Add FAQ entries with `/faqadd`.
+Follow the Outlast setup below before publishing an application panel.
+
+## Alert roles and channels
+
+Use numeric Discord IDs in the environment. Set each ping role to a dedicated, unprivileged role
+that members can safely assign themselves. Make it mentionable or grant Aero permission to mention
+roles in the announcement channel. Restart and repost `/roles` to show the new buttons.
+
+| Alert | Discord destination | Role |
+| --- | --- | --- |
+| Community poll | `/poll setup` | `POLLS_ROLE_ID` for @Polls Ping |
+| YouTube video | `UPLOADS_CHANNEL_ID` | `UPLOADS_ROLE_ID` |
+| YouTube LIVE | `STREAMS_CHANNEL_ID` | `STREAMS_ROLE_ID` |
+| TikTok videos and LIVE | `TIKTOK_CHANNEL_ID` | `TIKTOK_ROLE_ID` or the matching upload/stream role if unset |
+
+For YouTube set `YOUTUBE_CHANNEL_ID`, `YOUTUBE_API_KEY` and `LIVE_CHECK_ENABLED=true`.
+When live checking is configured, an API outage delays alerts until Aero can classify the video.
+Aero checks every three minutes. First startup skips old uploads and announces an active stream once.
+
+For TikTok LIVE, set `TIKTOK_USERNAME` to your handle, set the channel ID and enable live checks.
+Aero uses the unofficial [TikTokLive](https://github.com/isaackogan/TikTokLive) web client every
+three minutes. Availability depends on TikTok. Two offline checks reset the alert.
+
+For automatic TikTok videos, authorize your creator account with the
+[video.list scope](https://developers.tiktok.com/doc/tiktok-api-v2-video-list/).
+Set `TIKTOK_ACCESS_TOKEN` or supply `TIKTOK_CLIENT_KEY`, `TIKTOK_CLIENT_SECRET` and
+`TIKTOK_REFRESH_TOKEN` for [automatic renewal](https://developers.tiktok.com/doc/oauth-user-access-token-management/).
+Protect the database and backups as secrets because rotated refresh tokens are stored there.
+The first check skips old posts. Aero checks the latest 20 public videos every ten minutes.
+Keep credentials in the host environment or .env, never in Discord.
 
 ## Community polls
 An admin runs `/poll setup` and picks a text channel where Aero can view, send messages and send polls.
@@ -70,11 +99,20 @@ The renamed commands are `/faqadd`, `/faqremove`, `/ticketpanel`, `/giveawayrero
 Review any custom Discord command permissions after syncing.
 
 ## Running an Outlast season
-1. Players apply; admins press **Accept**, **Waitlist** or **Deny**.
-2. `/outlast episode` posts the Bottom-2 vote (duration like `24h`). One Discord vote each, final.
-3. When it closes, run `/outlast tally`, combine it with your Google Form results yourself, then
+1. Create a staff-only text channel. Deny View Channel to @everyone. Allow Aero and staff only.
+   Configure `MOD_ROLE_ID` and `ADMIN_ROLE_ID` for custom staff roles. Run `/outlast reviews`
+   with this channel. This saved choice overrides `OUTLAST_APPS_CHANNEL_ID`. Aero blocks a public
+   channel or the same channel as the application panel.
+2. Run `/outlast seasonstart` if needed, then `/outlast applypanel` in public #applications.
+   To refresh an existing panel in place, supply its message ID in the optional `message` field.
+   Use `/outlast applications enabled:False` to pause applications or True to reopen.
+3. Staff can use `/outlast queue` and `/outlast review` to repost a pending or waitlisted application
+   privately. Remove any old public copies separately. Staff choose **Accept**, **Waitlist** or **Deny**.
+   Applicants receive a DM on submission and each decision, with `/outlast status` as a private fallback.
+4. `/outlast episode` posts the Bottom-2 vote (duration like `24h`). One Discord vote each, final.
+5. When it closes, run `/outlast tally`, combine it with your Google Form results yourself, then
    `/outlast eliminate`.
-4. `/outlast crown` ends the season and rolls the winner's advantage. `/outlast useadvantage` spends it.
+6. `/outlast crown` ends the season and rolls the winner's advantage. `/outlast useadvantage` spends it.
 
 `OUTLAST_VOTE_MODE` sets whether a vote means **eliminate** (default) or **save**. Word your form to match.
 
@@ -89,14 +127,13 @@ Review any custom Discord command permissions after syncing.
   the in-server appeal ticket suits warnings and timeouts.
 - The anti-scam filter catches common patterns, not everything. Keep Discord's AutoMod on as well.
 - Level-weighted giveaways give 1 entry, plus 1 per 5 levels, up to 6.
-- On first start the YouTube poller records existing videos without announcing them.
 - `aero.db` holds all state; back it up. For 24/7 use, run under systemd, Docker or a process manager.
 
 ## Layout
 ```
 bot.py  config.py
 utils/  db, embeds, ui (errors), checks, helpers, gemini
-cogs/   youtube, outlast, faq_ai, leveling, roles, moderation, embeds, tickets, giveaways, onboarding, stats, polls
+cogs/   youtube, outlast, faq_ai, leveling, roles, moderation, embeds, tickets, giveaways, onboarding, stats, polls, tiktok
 data/   rules, Outlast context, scam blocklist
 tests/  smoke_test.py
 ```

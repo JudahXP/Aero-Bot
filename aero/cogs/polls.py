@@ -15,7 +15,7 @@ from discord.ext import commands, tasks
 from utils import embeds
 from utils.checks import admin_only
 from utils.gemini import GeminiError, PollIdea
-from utils.helpers import get_channel, normalize_question
+from utils.helpers import get_channel, normalize_question, role_ping
 from utils.ui import UserError, respond
 
 log = logging.getLogger("aero.polls")
@@ -139,7 +139,7 @@ class Polls(commands.Cog):
             for option in idea.choices:
                 poll.add_answer(text=option)
             try:
-                message = await channel.send(poll=poll)
+                message = await channel.send(poll=poll, **role_ping(self.bot.config.polls_role_id))
             except discord.HTTPException as exc:
                 state["error"] = f"Discord rejected the poll (code {exc.code})."
             else:

@@ -65,3 +65,11 @@ async def safe_dm(user: discord.abc.User, **kwargs) -> bool:
         return True
     except discord.HTTPException:
         return False
+
+
+def role_ping(role_id: int) -> dict:
+    if not role_id:
+        return {"allowed_mentions": discord.AllowedMentions.none()}
+    return {"content": f"<@&{role_id}>",
+            "allowed_mentions": discord.AllowedMentions(
+                everyone=False, users=False, roles=[discord.Object(id=role_id)], replied_user=False)}

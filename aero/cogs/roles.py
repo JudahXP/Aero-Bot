@@ -12,7 +12,9 @@ from utils.ui import SafeView, UserError, respond
 PING_ROLES = (  # key, label, emoji, config attribute
     ("uploads", "Uploads", "📺", "uploads_role_id"),
     ("streams", "Streams", "🔴", "streams_role_id"),
-    ("viewers", "Outlast Viewers", "⛏️", "outlast_viewers_role_id"),
+    ("polls", "Polls", "📊", "polls_role_id"),
+    ("tiktok", "TikTok", "🎵", "tiktok_role_id"),
+    ("viewers", "Outlast Viewers", "✨", "outlast_viewers_role_id"),
     ("giveaways", "Giveaways", "🎁", "giveaways_role_id"),
 )
 

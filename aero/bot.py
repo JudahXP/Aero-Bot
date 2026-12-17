@@ -20,7 +20,7 @@ log = logging.getLogger("aero")
 EXTENSIONS = tuple(
     f"cogs.{name}"
     for name in ("youtube", "outlast", "faq_ai", "leveling", "roles", "moderation",
-                 "embeds", "tickets", "giveaways", "onboarding", "stats", "polls")
+                 "embeds", "tickets", "giveaways", "onboarding", "stats", "polls", "tiktok")
 )
 
 
