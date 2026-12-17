@@ -15,7 +15,7 @@ from discord.ext import commands, tasks
 
 from config import BASE_DIR
 from utils import embeds
-from utils.checks import admin_only, require_admin
+from utils.checks import admin_only, require_mod, is_mod
 from utils.helpers import get_channel, get_member, parse_duration, safe_dm, truncate
 from utils.ui import SafeModal, SafeView, UserError, guarded, respond
 
@@ -46,6 +46,48 @@ async def set_roles(member: discord.Member | None, *, add: int = 0, remove: int 
     return ok
 
 
+def validate_reviews(channel, guild, config, public_id=None):
+    if (not isinstance(channel, discord.TextChannel) or channel.guild.id != guild.id
+            or channel.id == public_id or channel.permissions_for(guild.default_role).view_channel):
+        raise UserError("Choose a separate staff-only text channel with /outlast reviews.")
+    for target, overwrite in channel.overwrites.items():
+        if overwrite.view_channel is not True or target == guild.me:
+            continue
+        if isinstance(target, discord.Role):
+            permissions = target.permissions
+            staff = (target.tags is not None and target.tags.bot_id == guild.me.id) or (target.id in (config.admin_role_id, config.mod_role_id)
+                     or permissions.administrator or permissions.manage_guild or permissions.moderate_members)
+        else:
+            staff = is_mod(target, config)
+        if not staff:
+            raise UserError("Remove non-staff access to the review channel or configure the staff role IDs.")
+    perms = channel.permissions_for(guild.me)
+    if not (perms.view_channel and perms.send_messages and perms.embed_links):
+        raise UserError("Aero needs View Channel, Send Messages and Embed Links in the review channel.")
+
+
+async def review_channel(interaction, *, submitting=False):
+    bot = interaction.client
+    target = await bot.db.get_state("outlast_reviews", bot.config.outlast_apps_channel_id)
+    channel = await get_channel(bot, target)
+    validate_reviews(channel, interaction.guild, bot.config, interaction.channel_id if submitting else None)
+    return channel
+
+
+def application_card(app):
+    card = embeds.gold(f"✨ Outlast  ·  Application #{app['id']}", f"<@{app['user_id']}>  •  **{app['status'].title()}**")
+    card.set_thumbnail(url=head_url(app["ign"]))
+    card.add_field(name="Minecraft", value=f"`{app['ign']}`")
+    card.add_field(name="Time zone", value=app["timezone"])
+    card.add_field(name="Weekend availability", value=app["availability"], inline=False)
+    card.add_field(name="Mic and recording", value=app["recording"], inline=False)
+    view = SafeView()
+    for action in ("accept", "waitlist", "deny"):
+        if action != "waitlist" or app["status"] == "pending":
+            view.add_item(ApplicationButton(action, app["id"]))
+    return card, view
+
+
 async def begin_application(interaction: discord.Interaction) -> None:
     db = interaction.client.db
     season = await db.active_season(interaction.guild_id)
@@ -55,8 +97,9 @@ async def begin_application(interaction: discord.Interaction) -> None:
                             season["id"], interaction.user.id)
     if existing:
         raise UserError(f"You already applied this season (status: {existing['status']}).")
-    if not interaction.client.config.outlast_apps_channel_id:
-        raise UserError("Applications aren't configured yet. Please tell an admin.")
+    if await db.get_state(f"applications_closed:{season['id']}"):
+        raise UserError("Applications are closed for this season.")
+    await review_channel(interaction, submitting=True)
     await interaction.response.send_modal(ApplicationModal(season["id"]))
 
 
@@ -78,9 +121,12 @@ class ApplicationModal(SafeModal, title="Apply for Outlast"):
         if not IGN_PATTERN.fullmatch(ign):
             raise UserError("That isn't a valid Minecraft username (3-16 letters, numbers or _).")
         await interaction.response.defer(ephemeral=True, thinking=True)
-        channel = await get_channel(bot, bot.config.outlast_apps_channel_id)
-        if channel is None:
-            raise UserError("I can't reach the applications channel. Please tell an admin.")
+        channel = await review_channel(interaction, submitting=True)
+        season = await bot.db.active_season(interaction.guild_id)
+        if not season or season["id"] != self.season_id or await bot.db.get_state(f"applications_closed:{self.season_id}"):
+            raise UserError("Applications have closed for this season.")
+        if not all(field.value.strip() for field in (self.tz, self.availability, self.recording)):
+            raise UserError("Please fill in every answer.")
         try:
             app_id, _ = await bot.db.execute(
                 "INSERT INTO outlast_applications (season_id,user_id,ign,timezone,availability,recording,created_at) "
@@ -90,21 +136,19 @@ class ApplicationModal(SafeModal, title="Apply for Outlast"):
         except sqlite3.IntegrityError:
             raise UserError("You already applied this season.") from None
 
-        embed = embeds.gold("Outlast application", f"{interaction.user.mention} (`{interaction.user}`)")
-        embed.set_thumbnail(url=head_url(ign))
-        for name, value in (("Minecraft IGN", f"`{ign}`"), ("Timezone", self.tz.value),
-                            ("Weekend availability", self.availability.value),
-                            ("Mic / recording", self.recording.value)):
-            embed.add_field(name=name, value=value, inline=False)
-        view = SafeView()
-        for action in ("accept", "waitlist", "deny"):
-            view.add_item(ApplicationButton(action, app_id))
+        app = await bot.db.one("SELECT * FROM outlast_applications WHERE id=?", app_id)
+        embed, view = application_card(app)
         try:
             await channel.send(embed=embed, view=view)
         except discord.HTTPException:
             await bot.db.execute("DELETE FROM outlast_applications WHERE id=?", app_id)
             raise
-        await respond(interaction, embed=embeds.green("Application sent", "Good luck! You'll get a DM."))
+        receipt = embeds.gold("✨ Outlast  ·  Pending review",
+                              f"Thanks, **{ign}**! Staff received your application for **{season['name']}**.\n"
+                              "We’ll DM you when your status changes. Check it anytime with `/outlast status`.")
+        sent = await safe_dm(interaction.user, embed=receipt)
+        await respond(interaction, "Application received. Check your DMs." if sent else
+                      "Application received. I couldn't DM you. Check `/outlast status` for updates.")
 
 
 class ApplicationButton(discord.ui.DynamicItem[discord.ui.Button],
@@ -123,7 +167,9 @@ class ApplicationButton(discord.ui.DynamicItem[discord.ui.Button],
 
     @guarded
     async def callback(self, interaction: discord.Interaction) -> None:
-        require_admin(interaction)
+        require_mod(interaction)
+        if (await review_channel(interaction)).id != interaction.channel_id:
+            raise UserError("Use /outlast review to reopen this application in the staff channel.")
         bot, note = interaction.client, ""
         await interaction.response.defer()
         if self.action == "accept":
@@ -142,7 +188,8 @@ class ApplicationButton(discord.ui.DynamicItem[discord.ui.Button],
                                else ("denied", ("pending", "waitlist")))
             marks = ",".join("?" * len(allowed))
             _, changed = await bot.db.execute(
-                f"UPDATE outlast_applications SET status=?, reviewed_by=? WHERE id=? AND status IN ({marks})",
+                f"UPDATE outlast_applications SET status=?, reviewed_by=? WHERE id=? AND status IN ({marks}) "
+                "AND season_id IN (SELECT id FROM outlast_seasons WHERE status='active')",
                 status, interaction.user.id, self.app_id, *allowed)
             if not changed:
                 raise UserError("That application was already decided.")
@@ -154,9 +201,11 @@ class ApplicationButton(discord.ui.DynamicItem[discord.ui.Button],
             status = "Waitlisted" if status == "waitlist" else "Denied"
 
         user = bot.get_user(app["user_id"]) or await get_member(interaction.guild, app["user_id"])
-        if not user or not await safe_dm(user, embed=embeds.build("Outlast application", message, colour=colour)):
+        if not user or not await safe_dm(user, embed=embeds.build(f"✨ Outlast  ·  {status}", message, colour=colour)):
             note += " (couldn't DM them)"
         embed = interaction.message.embeds[0]
+        embed.title = f"✨ Outlast  ·  {status}"
+        embed.description = f"<@{app['user_id']}>  •  Application #{self.app_id}"
         embed.colour = colour
         embed.set_footer(text=f"{status} by {interaction.user}{note}")
         view = None
@@ -168,7 +217,7 @@ class ApplicationButton(discord.ui.DynamicItem[discord.ui.Button],
 
 
 class ApplyView(SafeView):
-    @discord.ui.button(label="Apply for Outlast", style=discord.ButtonStyle.primary, emoji="⛏️",
+    @discord.ui.button(label="Apply for Outlast", style=discord.ButtonStyle.primary, emoji="✨",
                        custom_id="outlast:apply")
     async def apply(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await begin_application(interaction)
@@ -214,7 +263,7 @@ class Outlast(commands.Cog):
     async def _season(self, guild_id: int):
         season = await self.bot.db.active_season(guild_id)
         if season is None:
-            raise UserError("No active season. Start one with /outlast season_start.")
+            raise UserError("No active season. Start one with /outlast seasonstart.")
         return season
 
     async def _channel(self):
@@ -230,11 +279,86 @@ class Outlast(commands.Cog):
 
     @outlast.command(name="applypanel", description="Post the Apply button (admin)")
     @admin_only()
-    async def apply_panel(self, interaction: discord.Interaction) -> None:
-        await interaction.channel.send(
-            embed=embeds.gold("Compete in Outlast", "Unscripted Minecraft challenges. Press below to apply."),
-            view=ApplyView())
+    @app_commands.describe(message="Existing Aero application panel message ID to update in this channel")
+    async def apply_panel(self, interaction: discord.Interaction, message: str | None = None) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await review_channel(interaction, submitting=True)
+        card = embeds.gold("✨ Outlast  ·  Join the cast",
+                           "One spot at the top. Can you survive the twists, win the challenges "
+                           "and outlast the other players in Minecraft?")
+        card.add_field(name="Before you apply", inline=False,
+                       value="Have your Minecraft name, time zone, weekend availability and mic setup ready.")
+        card.add_field(name="What happens next?", inline=False,
+                       value="Staff review your answers privately. We’ll DM your decision. "
+                             "Use `/outlast status` to check your application.")
+        if message:
+            if not re.fullmatch(r"[0-9]{15,20}", message):
+                raise UserError("Use Copy Message ID on the existing Outlast panel.")
+            panel = await interaction.channel.fetch_message(int(message))
+            if panel.author.id != self.bot.user.id or not any(
+                    getattr(child, "custom_id", None) == "outlast:apply"
+                    for row in panel.components for child in getattr(row, "children", [])):
+                raise UserError("That message is not an Aero application panel.")
+            await panel.edit(embed=card, view=ApplyView())
+            await respond(interaction, "Panel updated.")
+            return
+        await interaction.channel.send(embed=card, view=ApplyView())
         await respond(interaction, "Panel posted.")
+
+    @outlast.command(description="Choose a private channel for staff to review applications")
+    @admin_only()
+    async def reviews(self, interaction: discord.Interaction, channel: discord.TextChannel):
+        validate_reviews(channel, interaction.guild, self.bot.config)
+        await self.bot.db.set_state("outlast_reviews", channel.id)
+        await respond(interaction, f"Applications will go to {channel.mention}. Check that only staff have access.")
+
+    @outlast.command(description="Check your own application privately")
+    async def status(self, interaction: discord.Interaction):
+        season = await self._season(interaction.guild_id)
+        app = await self.bot.db.one("SELECT * FROM outlast_applications WHERE season_id=? AND user_id=?",
+                                    season["id"], interaction.user.id)
+        if app is None:
+            raise UserError("No application this season. Use /outlast apply when applications are open.")
+        label = "Waitlisted" if app["status"] == "waitlist" else app["status"].title()
+        colour = {"accepted": embeds.GREEN, "denied": embeds.RED}.get(app["status"], embeds.GOLD)
+        await respond(interaction, embed=embeds.build(f"✨ Outlast  ·  {label}",
+                      f"**{season['name']}**  •  `{app['ign']}`\nSubmitted <t:{int(app['created_at'])}:R>", colour=colour))
+
+    @outlast.command(description="See the current application queue privately (staff)")
+    async def queue(self, interaction: discord.Interaction):
+        require_mod(interaction)
+        season = await self._season(interaction.guild_id)
+        rows = await self.bot.db.all(
+            "SELECT user_id, status FROM outlast_applications WHERE season_id=? "
+            "AND status IN ('pending','waitlist') ORDER BY created_at", season["id"])
+        card = embeds.gold(f"✨ Outlast  ·  {len(rows)} awaiting a decision",
+                           "Use `/outlast review` to send an application to the private review channel.")
+        for status, label in (("pending", "Pending"), ("waitlist", "Waitlisted")):
+            people = [f"<@{r['user_id']}>" for r in rows if r["status"] == status]
+            card.add_field(name=f"{label} ({len(people)})", value=truncate("\n".join(people), 1024) or "None")
+        await respond(interaction, embed=card)
+
+    @outlast.command(description="Repost a pending or waitlisted application in the staff channel")
+    async def review(self, interaction: discord.Interaction, applicant: discord.User):
+        require_mod(interaction)
+        season = await self._season(interaction.guild_id)
+        channel = await review_channel(interaction)
+        app = await self.bot.db.one("SELECT * FROM outlast_applications WHERE season_id=? AND user_id=? "
+                                    "AND status IN ('pending','waitlist')", season["id"], applicant.id)
+        if not app:
+            raise UserError("No pending or waitlisted application for this member.")
+        card, view = application_card(app)
+        await channel.send(embed=card, view=view)
+        await respond(interaction, f"Sent to {channel.mention}.")
+
+    @outlast.command(description="Open or close applications for this season")
+    @admin_only()
+    async def applications(self, interaction: discord.Interaction, enabled: bool):
+        season = await self._season(interaction.guild_id)
+        if enabled:
+            await review_channel(interaction)
+        await self.bot.db.set_state(f"applications_closed:{season['id']}", not enabled)
+        await respond(interaction, "Applications opened." if enabled else "Applications closed.")
 
     # ── season & roster ──────────────────────────────────────
     @outlast.command(name="seasonstart", description="Start a new season (admin)")
@@ -320,7 +444,7 @@ class Outlast(commands.Cog):
         length = parse_duration(duration, minimum=60, maximum=14 * 86400)
         if length is None:
             raise UserError("Duration must be like 30m, 24h or 2d (1 minute to 14 days).")
-        if await db.one("SELECT 1 FROM outlast_episodes WHERE season_id=? AND status='open'", season["id"]):
+        if await db.one("SELECT 1 FROM outlast_episodes WHERE season_id=? AND status!='resolved'", season["id"]):
             raise UserError("A vote is already open. Use /outlast eliminate to resolve it first.")
 
         await interaction.response.defer(ephemeral=True)

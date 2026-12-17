@@ -5,3 +5,4 @@ feedparser>=6.0.11,<7
 aiohttp>=3.9,<4
 python-dotenv>=1.0,<2
 tzdata>=2024.1
+TikTokLive==7.0.1

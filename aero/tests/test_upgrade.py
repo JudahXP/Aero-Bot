@@ -23,7 +23,7 @@ class UpgradeTests(unittest.IsolatedAsyncioTestCase):
         self.channel = Mock(spec=discord.TextChannel, id=4)
         self.channel.guild.id = 1
         self.channel.send = AsyncMock(return_value=SimpleNamespace(jump_url="https://discord.com/test"))
-        self.bot = SimpleNamespace(db=self.db, config=SimpleNamespace(guild_id=1),
+        self.bot = SimpleNamespace(db=self.db, config=SimpleNamespace(guild_id=1, polls_role_id=77),
                                    get_channel=lambda _: self.channel, gemini=GeminiService("", "test"))
         await self.db.set_state(KEY, {"enabled": True, "channel": 4})
 
@@ -32,6 +32,7 @@ class UpgradeTests(unittest.IsolatedAsyncioTestCase):
             await Polls(self.bot).tick()
             poll = self.channel.send.call_args.kwargs["poll"]
             self.assertEqual(poll.duration.total_seconds(), 72 * 3600)
+            self.assertEqual(self.channel.send.call_args.kwargs["content"], "<@&77>")
             self.assertIn(poll.question, BACKUPS)
             now.return_value += 72 * 3600 - 1
             await Polls(self.bot).tick()
