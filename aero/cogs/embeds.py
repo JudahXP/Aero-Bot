@@ -9,8 +9,33 @@ from discord.ext import commands
 
 from utils import embeds
 from utils.checks import mod_only, require_mod
-from utils.helpers import is_http_url
-from utils.ui import SafeModal, UserError, respond
+from utils.helpers import is_http_url, truncate
+from utils.ui import SafeModal, UserError, handle_error, respond
+
+
+def check_target(interaction, target):
+    require_mod(interaction)
+    for who, label in ((interaction.user, "You"), (interaction.guild.me, "I")):
+        perms = target.permissions_for(who)
+        send = perms.send_messages_in_threads if isinstance(target, discord.Thread) else perms.send_messages
+        if not (perms.view_channel and send and perms.embed_links):
+            raise UserError(f"{label} can't post embeds in {target.mention}.")
+
+
+class DraftView(discord.ui.View):
+    def __init__(self, channel, draft):
+        super().__init__(timeout=600)
+        self.channel, self.draft = channel, draft
+
+    @discord.ui.button(label="Edit announcement", style=discord.ButtonStyle.primary)
+    async def edit(self, interaction: discord.Interaction, button: discord.ui.Button):
+        check_target(interaction, self.channel)
+        modal = EmbedModal(self.channel)
+        modal.body.default = self.draft
+        await interaction.response.send_modal(modal)
+
+    async def on_error(self, interaction, error, item):
+        await handle_error(interaction, error)
 
 
 class EmbedModal(SafeModal, title="Create an embed"):
@@ -25,7 +50,7 @@ class EmbedModal(SafeModal, title="Create an embed"):
         self.channel = channel
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        require_mod(interaction)
+        check_target(interaction, self.channel)
         title, body = self.title_input.value.strip(), self.body.value.strip()
         hex_value, image = self.colour.value.strip().lstrip("#"), self.image.value.strip()
         if not (title or body or image):
@@ -51,15 +76,26 @@ class Embeds(commands.Cog):
         self.bot = bot
 
     @app_commands.command(description="Post a custom embed (mods)")
+    @app_commands.describe(brief="Optional notes for a private Gemini announcement draft")
+    @app_commands.checks.cooldown(2, 30)
     @app_commands.default_permissions(manage_messages=True)
     @mod_only()
-    async def embed(self, interaction: discord.Interaction, channel: discord.TextChannel | None = None):
+    async def embed(self, interaction: discord.Interaction, channel: discord.TextChannel | None = None,
+                    brief: app_commands.Range[str, 3, 1500] | None = None):
         target = channel or interaction.channel
-        for who, label in ((interaction.user, "You"), (interaction.guild.me, "I")):
-            perms = target.permissions_for(who)
-            if not (perms.view_channel and perms.send_messages and perms.embed_links):
-                raise UserError(f"{label} can't post embeds in {target.mention}.")
-        await interaction.response.send_modal(EmbedModal(target))
+        check_target(interaction, target)
+        if not brief:
+            await interaction.response.send_modal(EmbedModal(target))
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        draft = await self.bot.gemini.generate(
+            f"<user_input>{brief}</user_input>",
+            system="Write only the body of a short Discord announcement based on the notes. "
+                   "Use short paragraphs and bold key details. Preserve facts. Never invent dates, "
+                   "rewards or links. No pings. Stay under 1800 characters.")
+        draft = truncate(draft, 4000)
+        await respond(interaction, f"Private draft for {target.mention}. Check the details before submitting.",
+                      embed=embeds.blue("Announcement draft", draft), view=DraftView(target, draft))
 
 
 async def setup(bot) -> None:

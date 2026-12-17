@@ -11,12 +11,26 @@ from discord.ext import commands
 from config import BASE_DIR
 from utils import embeds
 from utils.checks import admin_only, require_mod
+from utils.gemini import GeminiError
 from utils.helpers import get_channel, get_member, normalize_question, safe_dm, truncate
 from utils.ui import SafeModal, SafeView, UserError, guarded, respond
 
 
 def faq_embed(row) -> discord.Embed:
     return embeds.blue(row["question"], row["answer"])
+
+
+def review_embed(question, user_id, *, moderator=None, answer=None):
+    if answer is not None:
+        card = embeds.green("✓  FAQ answered", f"**{question}**\n\n{answer}")
+        card.add_field(name="Answered by", value=moderator.mention)
+    elif moderator:
+        card = embeds.build("Review dismissed", question, colour=discord.Colour.greyple())
+        card.add_field(name="Dismissed by", value=moderator.mention)
+    else:
+        card = embeds.gold("FAQ  ·  Awaiting an answer", question)
+    card.add_field(name="Asked by", value=f"<@{user_id}>")
+    return card
 
 
 class FAQSelect(discord.ui.Select):
@@ -49,21 +63,25 @@ class AnswerModal(SafeModal, title="Answer and save to FAQ"):
         self.add_item(self.answer)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        db = interaction.client.db
-        _, changed = await db.execute("UPDATE qna_reviews SET status='answered' WHERE id=? AND status='pending'",
-                                      self.review["id"])
-        if not changed:
-            raise UserError("Someone already handled this one.")
-        await interaction.response.defer(ephemeral=True)
+        require_mod(interaction)
         question, answer = self.question.value.strip(), self.answer.value.strip()
-        await db.upsert_faq(question, normalize_question(question), answer, interaction.user.id)
-        embed = self.message.embeds[0]
-        embed.colour = embeds.GREEN
-        embed.add_field(name=f"Answered by {interaction.user}", value=truncate(answer, 1024), inline=False)
-        await self.message.edit(embed=embed, view=None)
+        normalized = normalize_question(question)
+        if not normalized or not answer:
+            raise UserError("Enter both a question and an answer.")
+        await interaction.response.defer(ephemeral=True)
+        saved = await interaction.client.db.upsert_faq(
+            question, normalized, answer, interaction.user.id, review_id=self.review["id"])
+        if not saved:
+            raise UserError("Someone already handled this one.")
+        receipt = "Saved to the FAQ."
+        card = review_embed(question, self.review["user_id"], moderator=interaction.user, answer=answer)
+        try:
+            await self.message.edit(embed=card, view=None)
+        except discord.HTTPException:
+            receipt += " I couldn't update the review card."
         user = await get_member(interaction.guild, self.review["user_id"])
-        sent = user and await safe_dm(user, embed=embeds.blue(question, answer))
-        await respond(interaction, "Saved to the FAQ." + ("" if sent else " I couldn't DM the asker."))
+        sent = user and await safe_dm(user, embed=embeds.green(question, answer))
+        await respond(interaction, receipt + (" Answer sent by DM." if sent else " I couldn't DM the asker."))
 
 
 class ReviewButton(discord.ui.DynamicItem[discord.ui.Button],
@@ -89,9 +107,11 @@ class ReviewButton(discord.ui.DynamicItem[discord.ui.Button],
         if self.action == "answer":
             await interaction.response.send_modal(AnswerModal(review, interaction.message))
             return
-        await db.execute("UPDATE qna_reviews SET status='dismissed' WHERE id=?", self.review_id)
-        embed = interaction.message.embeds[0]
-        embed.set_footer(text=f"Dismissed by {interaction.user}")
+        _, changed = await db.execute(
+            "UPDATE qna_reviews SET status='dismissed' WHERE id=? AND status='pending'", self.review_id)
+        if not changed:
+            raise UserError("Someone already handled this one.")
+        embed = review_embed(review["question"], review["user_id"], moderator=interaction.user)
         await interaction.response.edit_message(embed=embed, view=None)
 
 
@@ -140,17 +160,17 @@ class FAQAndAI(commands.Cog):
 
     faq.autocomplete("question")(_faq_choices)
 
-    @app_commands.command(description="Add or update a FAQ entry (admin)")
+    @app_commands.command(name="faqadd", description="Add or update a FAQ entry (admin)")
     @admin_only()
     async def faq_add(self, interaction: discord.Interaction, question: app_commands.Range[str, 3, 200],
                       answer: app_commands.Range[str, 1, 2000]):
         normalized = normalize_question(question)
-        if not normalized:
-            raise UserError("Write the question using words.")
-        await self.bot.db.upsert_faq(question, normalized, answer, interaction.user.id)
+        if not normalized or not answer.strip():
+            raise UserError("Enter both a question and an answer.")
+        await self.bot.db.upsert_faq(question.strip(), normalized, answer.strip(), interaction.user.id)
         await respond(interaction, "Saved.")
 
-    @app_commands.command(description="Remove a FAQ entry (admin)")
+    @app_commands.command(name="faqremove", description="Remove a FAQ entry (admin)")
     @admin_only()
     async def faq_remove(self, interaction: discord.Interaction, question: str):
         if not (question.isdigit() and len(question) < 12):
@@ -166,13 +186,18 @@ class FAQAndAI(commands.Cog):
     async def ask(self, interaction: discord.Interaction, question: app_commands.Range[str, 3, 500]):
         db, cfg = self.bot.db, self.bot.config
         normalized = normalize_question(question)
+        if not normalized:
+            raise UserError("Write the question using words.")
         if match := await db.find_faq(normalized):
             await interaction.response.send_message(embed=faq_embed(match))
             return
         self._throttle(interaction.user.id)
         await interaction.response.defer(thinking=True)
-        result = await self.bot.gemini.answer(question, context=await self._context())
-        if result.confident and result.answer.strip():
+        try:
+            result = await self.bot.gemini.answer(question, context=await self._context())
+        except GeminiError:
+            result = None
+        if result and result.confident and result.answer.strip():
             embed = embeds.blue(truncate(question, 256), truncate(result.answer, 3900))
             embed.add_field(name="\u200b", value="-# AI answer. Staff have the final say.", inline=False)
             await interaction.followup.send(embed=embed)
@@ -191,8 +216,12 @@ class FAQAndAI(commands.Cog):
             view = SafeView()
             view.add_item(ReviewButton("answer", review_id))
             view.add_item(ReviewButton("dismiss", review_id))
-            await channel.send(embed=embeds.blue("Question needs a human",
-                                                 f"{question}\n\nFrom {interaction.user.mention}"), view=view)
+            try:
+                await channel.send(embed=review_embed(question, interaction.user.id), view=view)
+            except discord.HTTPException:
+                await db.execute("DELETE FROM qna_reviews WHERE id=? AND status='pending'", review_id)
+                await interaction.followup.send("I couldn't reach the review channel. Please ask a moderator.")
+                return
         await interaction.followup.send("I'm not sure, so I've sent that to the team. You'll get a DM if they answer.")
 
     @app_commands.command(description="Ask Gemini anything (bot-commands channel only)")

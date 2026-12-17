@@ -132,7 +132,7 @@ class Tickets(commands.Cog):
     def __init__(self, bot) -> None:
         self.bot = bot
 
-    @app_commands.command(description="Post the ticket panel (admin)")
+    @app_commands.command(name="ticketpanel", description="Post the ticket panel (admin)")
     @admin_only()
     async def ticket_panel(self, interaction: discord.Interaction):
         await interaction.channel.send(

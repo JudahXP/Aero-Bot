@@ -121,6 +121,7 @@ class Moderation(commands.Cog):
         await self._finish(interaction, "Member kicked", member=f"{member} ({member.id})", reason=reason)
 
     @app_commands.command(description="Ban a user")
+    @app_commands.rename(delete_days="days")
     @app_commands.default_permissions(ban_members=True)
     @app_commands.checks.bot_has_permissions(ban_members=True)
     @perms_or_admin(ban_members=True)

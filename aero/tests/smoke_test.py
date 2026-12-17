@@ -39,10 +39,16 @@ async def main() -> None:
             assert all(v.is_persistent() for v in bot.persistent_views)
 
             payload = [c.to_dict(bot.tree) for c in bot.tree.get_commands()]
+            def check_names(items):
+                for item in items:
+                    assert "_" not in item["name"], item
+                    check_names(item.get("options", []))
+
+            check_names(payload)
             names = {c["name"] for c in payload}
-            expected = {"outlast", "faq", "faq_add", "faq_remove", "ask", "gemini", "rank", "leaderboard",
+            expected = {"outlast", "faq", "faqadd", "faqremove", "ask", "gemini", "rank", "leaderboard",
                         "roles", "timeout", "kick", "ban", "warn", "warnings", "purge", "lockdown", "embed",
-                        "giveaway", "ticket_panel"}
+                        "giveaway", "ticketpanel", "giveawayreroll", "poll"}
             assert expected <= names, expected - names
 
             db = bot.db

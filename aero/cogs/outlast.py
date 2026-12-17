@@ -228,7 +228,7 @@ class Outlast(commands.Cog):
     async def apply(self, interaction: discord.Interaction) -> None:
         await begin_application(interaction)
 
-    @outlast.command(name="apply_panel", description="Post the Apply button (admin)")
+    @outlast.command(name="applypanel", description="Post the Apply button (admin)")
     @admin_only()
     async def apply_panel(self, interaction: discord.Interaction) -> None:
         await interaction.channel.send(
@@ -237,7 +237,7 @@ class Outlast(commands.Cog):
         await respond(interaction, "Panel posted.")
 
     # ── season & roster ──────────────────────────────────────
-    @outlast.command(description="Start a new season (admin)")
+    @outlast.command(name="seasonstart", description="Start a new season (admin)")
     @admin_only()
     async def season_start(self, interaction: discord.Interaction, name: app_commands.Range[str, 1, 80] | None = None):
         await interaction.response.defer(ephemeral=True)
@@ -298,6 +298,7 @@ class Outlast(commands.Cog):
 
     # ── episodes & voting ────────────────────────────────────
     @outlast.command(description="Open a bottom-2 elimination vote (admin)")
+    @app_commands.rename(player_one="first", player_two="second", google_form_url="form")
     @app_commands.describe(duration="How long voting lasts, e.g. 24h or 2d", google_form_url="Your Google Form link")
     @admin_only()
     async def episode(self, interaction: discord.Interaction,
@@ -452,7 +453,7 @@ class Outlast(commands.Cog):
         await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions(users=[winner]))
         await respond(interaction, "Winner crowned.")
 
-    @outlast.command(description="Mark a player's stored advantage as used (admin)")
+    @outlast.command(name="useadvantage", description="Mark a player's stored advantage as used (admin)")
     @admin_only()
     async def use_advantage(self, interaction: discord.Interaction, player: discord.User):
         row = await self.bot.db.one(

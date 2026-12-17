@@ -69,9 +69,12 @@ class Leveling(commands.Cog):
         level, progress = level_from_xp(xp)
         needed = xp_to_next(level)
         filled = progress * 12 // needed
-        embed = embeds.blue(f"{member.display_name}'s rank",
-                            f"**Level {level}** · #{await self.bot.db.rank_of(interaction.guild_id, xp)}\n"
-                            f"`{'█' * filled}{'░' * (12 - filled)}` {progress}/{needed} XP\nTotal: {xp} XP")
+        rank = await self.bot.db.rank_of(interaction.guild_id, xp)
+        embed = embeds.blue(f"{member.display_name}  ·  Level {level}",
+                            f"`{'█' * filled}{'░' * (12 - filled)}`  **{progress / needed:.0%}**")
+        embed.add_field(name="Server rank", value=f"#{rank:,}")
+        embed.add_field(name="Total XP", value=f"{xp:,}")
+        embed.add_field(name=f"To level {level + 1}", value=f"{needed - progress:,} XP")
         embed.set_thumbnail(url=member.display_avatar.url)
         await interaction.response.send_message(embed=embed)
 
@@ -80,9 +83,12 @@ class Leveling(commands.Cog):
         rows = await self.bot.db.top_xp(interaction.guild_id)
         if not rows:
             raise UserError("Nobody has XP yet.")
-        lines = [f"**{i}.** <@{r['user_id']}> · level {level_from_xp(r['xp'])[0]} ({r['xp']} XP)"
-                 for i, r in enumerate(rows, 1)]
-        await interaction.response.send_message(embed=embeds.blue("Leaderboard", "\n".join(lines)))
+        places = ["🥇", "🥈", "🥉"]
+        lines = []
+        for i, row in enumerate(rows, 1):
+            place = places[i - 1] if i <= 3 else f"**{i}.**"
+            lines.append(f"{place} <@{row['user_id']}>  ·  Level {level_from_xp(row['xp'])[0]}  ·  {row['xp']:,} XP")
+        await interaction.response.send_message(embed=embeds.gold("XP leaderboard", "\n".join(lines)))
 
 
 async def setup(bot) -> None:
