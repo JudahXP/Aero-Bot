@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import logging
 import re
+import time
+import unicodedata
 from datetime import timedelta
 
 import discord
@@ -42,6 +44,7 @@ def load_blocklist() -> set[str]:
 
 
 def scam_link_reason(content: str, blocklist: set[str]) -> str | None:
+    content = unicodedata.normalize("NFKC", content).translate(dict.fromkeys(map(ord, "​‌‍﻿")))
     hosts = [h.split("@")[-1].split(":")[0].lower().rstrip(".") for h in URL_HOST.findall(content)]
     unknown = [h for h in hosts if not _matches(h, SAFE_DOMAINS)]
     if any(_matches(h, blocklist) for h in hosts):
@@ -74,7 +77,9 @@ class Moderation(commands.Cog):
 
     async def log_action(self, title: str, **fields) -> None:
         channel = await get_channel(self.bot, self.bot.config.mod_logs_channel_id)
-        if channel is None:
+        if (not isinstance(channel, discord.TextChannel) or channel.guild.id != self.bot.config.guild_id
+                or channel.permissions_for(channel.guild.default_role).view_channel):
+            log.warning("Skipped mod log: configure a private MOD_LOGS_CHANNEL_ID")
             return
         embed = embeds.red(title)
         for name, value in fields.items():
@@ -147,10 +152,10 @@ class Moderation(commands.Cog):
                    reason: app_commands.Range[str, 1, 400]):
         ensure_outranks(interaction.user, member)
         await interaction.response.defer(ephemeral=True)
-        await self.bot.db.add_warning(interaction.guild_id, member.id, interaction.user.id, reason)
+        warning_id = await self.bot.db.add_warning(interaction.guild_id, member.id, interaction.user.id, reason)
         total = len(await self.bot.db.get_warnings(interaction.guild_id, member.id))
         await self._notify(member, f"You were warned in {interaction.guild.name}. Reason: {reason}")
-        await self._finish(interaction, "Member warned", member=f"{member.mention} ({member.id})",
+        await self._finish(interaction, f"Member warned · #{warning_id}", member=f"{member.mention} ({member.id})",
                            reason=reason, total_warnings=total)
 
     @app_commands.command(description="List a member's warnings")
@@ -164,6 +169,88 @@ class Moderation(commands.Cog):
                                                     "\n".join(lines) or "Clean record."))
         await self.log_action("Warnings viewed", moderator=interaction.user.mention, member=member.mention)
 
+    @app_commands.command(description="Revoke one warning while preserving its audit history")
+    @app_commands.default_permissions(moderate_members=True)
+    @perms_or_admin(moderate_members=True)
+    async def unwarn(self, interaction: discord.Interaction, member: discord.Member,
+                     warning: app_commands.Range[int, 1, 2147483647], reason: app_commands.Range[str, 1, 400]):
+        ensure_outranks(interaction.user, member)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if not await self.bot.db.revoke_warning(interaction.guild_id, member.id, warning, interaction.user.id, reason):
+            raise UserError("No active warning with that ID for this member.")
+        await safe_dm(member, embed=embeds.green(f"Warning #{warning} revoked", reason))
+        await self._finish(interaction, f"Warning #{warning} revoked", member=member.mention, reason=reason)
+
+    @app_commands.command(description="End a member's timeout early")
+    @app_commands.default_permissions(moderate_members=True)
+    @app_commands.checks.bot_has_permissions(moderate_members=True)
+    @perms_or_admin(moderate_members=True)
+    async def untimeout(self, interaction: discord.Interaction, member: discord.Member,
+                        reason: app_commands.Range[str, 1, 400]):
+        ensure_outranks(interaction.user, member)
+        if not member.is_timed_out():
+            raise UserError("This member has no active timeout.")
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await member.timeout(None, reason=f"{interaction.user}: {reason}")
+        await safe_dm(member, embed=embeds.green("Timeout lifted", reason))
+        await self._finish(interaction, "Timeout lifted", member=member.mention, reason=reason)
+
+    @app_commands.command(description="Set the channel delay in seconds, or use zero to disable")
+    @app_commands.default_permissions(manage_channels=True)
+    @app_commands.checks.bot_has_permissions(manage_channels=True)
+    @perms_or_admin(manage_channels=True)
+    async def slowmode(self, interaction: discord.Interaction, seconds: app_commands.Range[int, 0, 21600]):
+        channel = interaction.channel
+        if not isinstance(channel, discord.TextChannel):
+            raise UserError("Use slowmode in a text channel.")
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        before = channel.slowmode_delay
+        await channel.edit(slowmode_delay=seconds, reason=f"Slowmode by {interaction.user}")
+        await self._finish(interaction, f"Slowmode · {before}s → {seconds}s", channel=channel.mention)
+
+    @app_commands.command(description="Save a staff-only note without warning the member")
+    @app_commands.default_permissions(moderate_members=True)
+    @perms_or_admin(moderate_members=True)
+    async def modnote(self, interaction: discord.Interaction, member: discord.Member,
+                      note: app_commands.Range[str, 1, 600]):
+        ensure_outranks(interaction.user, member)
+        if not note.strip():
+            raise UserError("Add some context first.")
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        note_id, _ = await self.bot.db.execute(
+            "INSERT INTO mod_notes (guild_id,user_id,moderator_id,note,created_at) VALUES (?,?,?,?,?)",
+            interaction.guild_id, member.id, interaction.user.id, note.strip(), time.time())
+        await self._finish(interaction, f"Staff note #{note_id} saved", member=member.mention)
+
+    @app_commands.command(description="Privately check a member's warnings, timeout and recent staff notes")
+    @app_commands.default_permissions(moderate_members=True)
+    @perms_or_admin(moderate_members=True)
+    async def modhistory(self, interaction: discord.Interaction, member: discord.Member):
+        db = self.bot.db
+        warnings = await db.get_warnings(interaction.guild_id, member.id)
+        notes = await db.all("SELECT * FROM mod_notes WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT 5",
+                             interaction.guild_id, member.id)
+        revoked = await db.all(
+            "SELECT r.* FROM warning_revocations r JOIN warnings w ON w.id=r.warning_id "
+            "WHERE w.guild_id=? AND w.user_id=? ORDER BY r.created_at DESC LIMIT 3",
+            interaction.guild_id, member.id)
+        card = embeds.blue("Moderation history", f"{member.mention}  •  `{member.id}`")
+        card.set_thumbnail(url=member.display_avatar.url)
+        card.add_field(name="Account created", value=discord.utils.format_dt(member.created_at, "R"))
+        card.add_field(name="Timeout", value=discord.utils.format_dt(member.timed_out_until, "R")
+                       if member.is_timed_out() else "None")
+        card.add_field(name="Active warnings", value=str(len(warnings)))
+        for row in warnings[:3]:
+            card.add_field(name=f"Warning #{row['id']}", value=truncate(row["reason"], 220), inline=False)
+        for row in revoked:
+            card.add_field(name=f"Revoked #{row['warning_id']}", value=f"<@{row['moderator_id']}> · {truncate(row['reason'], 220)}",
+                           inline=False)
+        for row in notes:
+            card.add_field(name=f"Note #{row['id']}", inline=False,
+                           value=f"<@{row['moderator_id']}> · <t:{int(row['created_at'])}:d>\n{row['note']}")
+        await respond(interaction, embed=card)
+        await self.log_action("History viewed", moderator=interaction.user.mention, member=member.mention)
+
     @app_commands.command(description="Delete recent messages")
     @app_commands.default_permissions(manage_messages=True)
     @app_commands.checks.bot_has_permissions(manage_messages=True, read_message_history=True)
@@ -172,7 +259,7 @@ class Moderation(commands.Cog):
                     member: discord.User | None = None):
         await interaction.response.defer(ephemeral=True)
         check = (lambda m: m.author.id == member.id) if member else (lambda m: True)
-        deleted = await interaction.channel.purge(limit=amount, check=check, reason=str(interaction.user))
+        deleted = await interaction.channel.purge(limit=amount, check=lambda m: not m.pinned and check(m), reason=str(interaction.user))
         await self._finish(interaction, f"Purged {len(deleted)} message(s)",
                            channel=interaction.channel.mention, filter=member.mention if member else "None")
 

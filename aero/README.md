@@ -55,7 +55,7 @@ roles in the announcement channel. Restart and repost `/roles` to show the new b
 | Community poll | `/poll setup` | `POLLS_ROLE_ID` for @Polls Ping |
 | YouTube video | `UPLOADS_CHANNEL_ID` | `UPLOADS_ROLE_ID` |
 | YouTube LIVE | `STREAMS_CHANNEL_ID` | `STREAMS_ROLE_ID` |
-| TikTok videos and LIVE | `TIKTOK_CHANNEL_ID` | `TIKTOK_ROLE_ID` or the matching upload/stream role if unset |
+| TikTok LIVE | `TIKTOK_CHANNEL_ID` | `TIKTOK_ROLE_ID` or `STREAMS_ROLE_ID` if unset |
 
 For YouTube set `YOUTUBE_CHANNEL_ID`, `YOUTUBE_API_KEY` and `LIVE_CHECK_ENABLED=true`.
 When live checking is configured, an API outage delays alerts until Aero can classify the video.
@@ -65,20 +65,21 @@ For TikTok LIVE, set `TIKTOK_USERNAME` to your handle, set the channel ID and en
 Aero uses the unofficial [TikTokLive](https://github.com/isaackogan/TikTokLive) web client every
 three minutes. Availability depends on TikTok. Two offline checks reset the alert.
 
-For automatic TikTok videos, authorize your creator account with the
-[video.list scope](https://developers.tiktok.com/doc/tiktok-api-v2-video-list/).
-Set `TIKTOK_ACCESS_TOKEN` or supply `TIKTOK_CLIENT_KEY`, `TIKTOK_CLIENT_SECRET` and
-`TIKTOK_REFRESH_TOKEN` for [automatic renewal](https://developers.tiktok.com/doc/oauth-user-access-token-management/).
-Protect the database and backups as secrets because rotated refresh tokens are stored there.
-The first check skips old posts. Aero checks the latest 20 public videos every ten minutes.
-Keep credentials in the host environment or .env, never in Discord.
+No TikTok account credentials are needed. Remove previous access tokens, refresh tokens and app
+keys from your host. If you authorized an app solely for Aero, revoke its access in TikTok.
+Old databases and backups can contain a previously rotated token. Keep them private.
 
 ## Community polls
 An admin runs `/poll setup` and picks a text channel where Aero can view, send messages and send polls.
-The first vote posts on the next minute check. Each native Discord poll lasts 72 hours.
+The first vote posts on the next minute check. New polls run for 24 hours and mention the configured `POLLS_ROLE_ID`.
+On upgrade, the next post is due 24 hours after the previous poll. If overdue, one poll posts at the
+next check. An existing vote retains its original Discord closing time and may overlap the first daily vote.
 Aero saves the schedule in SQLite. Keep one bot instance running and persist the database across deploys.
 After downtime Aero posts at most one overdue poll. Moving channels keeps the next scheduled time.
 
+- `/poll queue` sets or replaces the next question. Separate two to five choices with `|`, e.g.
+  `Survival | Skyblock | Parkour`. The override survives restarts and failed sends.
+- `/poll unqueue` cancels the override. Automatic questions resume after a successful custom post.
 - `/poll status` shows the channel, latest poll, next attempt and any delivery issue.
 - `/poll pause` stops future posts. Use `/poll setup` to resume.
 - Gemini receives the last six poll questions to avoid repeats. If the key is missing, the service fails
@@ -98,6 +99,21 @@ The renamed commands are `/faqadd`, `/faqremove`, `/ticketpanel`, `/giveawayrero
 `/outlast applypanel`, `/outlast seasonstart` and `/outlast useadvantage`.
 Review any custom Discord command permissions after syncing.
 
+## Private applicant conversations
+
+- Use `/outlast interviews` to choose a regular channel such as #applications where the applicant and
+  reviewer can view the channel, read message history and send messages in threads. Keep the review
+  queue in a separate staff-only channel. Aero also needs Create Private Threads, Manage Threads and Embed Links.
+- Select **Open interview** on a staff card and write a question. Aero invites the applicant and
+  reviewer to a private thread. Staff with Manage Threads can also access it. Further questions
+  reuse the thread. The application remains open. Either the applicant or staff can close the thread.
+- Only the question goes into the interview. The full application stays in the review channel.
+  Interview threads have no Gemini summary. Applicants can find their thread using `/outlast status`.
+- Accept, Waitlist and Deny open a form for an optional applicant-facing message. Aero stores the decision
+  and displays the message in DMs and private status. A moderator cannot review their own application.
+- For existing cards without the interview button, use `/outlast review` to post an updated review.
+  Use `/roles message:<ID>` to refresh the role panel in place.
+
 ## Running an Outlast season
 1. Create a staff-only text channel. Deny View Channel to @everyone. Allow Aero and staff only.
    Configure `MOD_ROLE_ID` and `ADMIN_ROLE_ID` for custom staff roles. Run `/outlast reviews`
@@ -115,6 +131,16 @@ Review any custom Discord command permissions after syncing.
 6. `/outlast crown` ends the season and rolls the winner's advantage. `/outlast useadvantage` spends it.
 
 `OUTLAST_VOTE_MODE` sets whether a vote means **eliminate** (default) or **save**. Word your form to match.
+
+## Moderation tools
+
+- `/modnote` saves a staff-only note. `/modhistory` privately shows the five latest notes,
+  active warning count, recent warnings and revocations, account age and timeout.
+- `/unwarn` requires the member, warning ID and reason. The original warning and revocation remain
+  in SQLite. `/untimeout` ends an active timeout early. Both attempt to DM the member.
+- `/slowmode` accepts 0–21600 seconds. Zero turns it off. `/purge` skips pinned messages.
+- Keep mod logs private. Aero skips logging if @everyone can view the destination. Check any
+  additional channel overrides yourself. Use dedicated ping roles without staff permissions or private access.
 
 ## Permissions
 - **Admin** (`ADMIN_ROLE_ID` or Manage Server): Outlast, FAQ, giveaway and panel commands.

@@ -18,6 +18,12 @@ CREATE TABLE IF NOT EXISTS users_xp (
 CREATE TABLE IF NOT EXISTS warnings (
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
     moderator_id INTEGER NOT NULL, reason TEXT NOT NULL, created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS warning_revocations (
+    warning_id INTEGER PRIMARY KEY REFERENCES warnings(id), moderator_id INTEGER NOT NULL,
+    reason TEXT NOT NULL, created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS mod_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+    moderator_id INTEGER NOT NULL, note TEXT NOT NULL, created_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS faq (
     id INTEGER PRIMARY KEY AUTOINCREMENT, question TEXT NOT NULL,
     normalized TEXT NOT NULL UNIQUE, answer TEXT NOT NULL,
@@ -50,6 +56,10 @@ CREATE TABLE IF NOT EXISTS outlast_applications (
     user_id INTEGER NOT NULL, ign TEXT NOT NULL, timezone TEXT NOT NULL, availability TEXT NOT NULL,
     recording TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', reviewed_by INTEGER,
     created_at REAL NOT NULL, UNIQUE (season_id, user_id));
+CREATE TABLE IF NOT EXISTS outlast_decisions (
+    application_id INTEGER NOT NULL REFERENCES outlast_applications(id),
+    status TEXT NOT NULL, reviewer INTEGER NOT NULL, message TEXT NOT NULL, created_at REAL NOT NULL,
+    PRIMARY KEY(application_id, status));
 CREATE TABLE IF NOT EXISTS outlast_contestants (
     id INTEGER PRIMARY KEY AUTOINCREMENT, season_id INTEGER NOT NULL REFERENCES outlast_seasons(id),
     user_id INTEGER NOT NULL, ign TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'alive',
@@ -168,8 +178,16 @@ class Database:
         return row_id
 
     async def get_warnings(self, guild_id, user_id) -> list:
-        return await self.all("SELECT * FROM warnings WHERE guild_id=? AND user_id=? ORDER BY id DESC",
+        return await self.all("SELECT * FROM warnings WHERE guild_id=? AND user_id=? "
+                              "AND id NOT IN (SELECT warning_id FROM warning_revocations) ORDER BY id DESC",
                               guild_id, user_id)
+
+    async def revoke_warning(self, guild_id, user_id, warning_id, moderator_id, reason):
+        _, changed = await self.execute(
+            "INSERT OR IGNORE INTO warning_revocations (warning_id, moderator_id, reason, created_at) "
+            "SELECT id, ?, ?, ? FROM warnings WHERE guild_id=? AND user_id=? AND id=?",
+            moderator_id, reason, time.time(), guild_id, user_id, warning_id)
+        return bool(changed)
 
     # ── FAQ ──────────────────────────────────────────────────
     async def upsert_faq(self, question: str, normalized: str, answer: str, author: int,
@@ -218,7 +236,22 @@ class Database:
         return await self.one("SELECT * FROM outlast_contestants WHERE season_id=? AND user_id=?",
                               season_id, user_id)
 
-    async def accept_application(self, app_id: int, reviewer: int, capacity: int):
+    async def review_application(self, app_id, reviewer, status, message):
+        if status not in ("waitlist", "denied"):
+            raise ValueError(status)
+        async with self.transaction() as db:
+            changed = await db.execute(
+                "UPDATE outlast_applications SET status=?, reviewed_by=? WHERE id=? "
+                "AND (status='pending' OR (status='waitlist' AND ?='denied')) "
+                "AND season_id IN (SELECT id FROM outlast_seasons WHERE status='active')",
+                (status, reviewer, app_id, status))
+            if not changed.rowcount:
+                return False
+            await db.execute("INSERT INTO outlast_decisions VALUES (?,?,?,?,?)",
+                             (app_id, status, reviewer, message, time.time()))
+            return True
+
+    async def accept_application(self, app_id: int, reviewer: int, capacity: int, message: str = ""):
         """Atomically accept. Returns (application_row, None) or (None, reason)."""
         async with self.transaction() as db:
             async with db.execute(
@@ -237,6 +270,8 @@ class Database:
                              (app["season_id"], app["user_id"], app["ign"], time.time()))
             await db.execute("UPDATE outlast_applications SET status='accepted', reviewed_by=? WHERE id=?",
                              (reviewer, app_id))
+            await db.execute("INSERT INTO outlast_decisions VALUES (?,?,?,?,?)",
+                             (app_id, "accepted", reviewer, message, time.time()))
         return app, None
 
     async def cast_vote(self, episode_id: int, voter_id: int, contestant_id: int) -> str:

@@ -31,10 +31,10 @@ class UpgradeTests(unittest.IsolatedAsyncioTestCase):
         with patch("cogs.polls.time.time", return_value=1000) as now:
             await Polls(self.bot).tick()
             poll = self.channel.send.call_args.kwargs["poll"]
-            self.assertEqual(poll.duration.total_seconds(), 72 * 3600)
+            self.assertEqual(poll.duration.total_seconds(), 24 * 3600)
             self.assertEqual(self.channel.send.call_args.kwargs["content"], "<@&77>")
             self.assertIn(poll.question, BACKUPS)
-            now.return_value += 72 * 3600 - 1
+            now.return_value += 24 * 3600 - 1
             await Polls(self.bot).tick()
             self.channel.send.assert_awaited_once()
             now.return_value += 1
@@ -76,3 +76,25 @@ class UpgradeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("answered", card.title)
         self.assertIn(answer, card.description)
         self.assertIn("dismissed", review_embed("Why?", 1, moderator=mod).title)
+
+    async def test_migrate_schedule_once(self):
+        await self.db.set_state(KEY, {"next": 3 * 86400, "enabled": False, "channel": 4})
+        for _ in range(2):
+            cog = Polls(self.bot)
+            with patch.object(cog.scheduler, "start"):
+                await cog.cog_load()
+            state = await self.db.get_state(KEY)
+            self.assertEqual(state["next"], 86400)
+            self.assertFalse(state["enabled"])
+
+    async def test_queue_only_consumed_on_success(self):
+        idea = {"question": "Pick a day?", "choices": ["Friday", "Saturday"]}
+        await self.db.set_state("next_poll", idea)
+        self.channel.permissions_for.return_value.send_polls = False
+        await Polls(self.bot).tick()
+        self.assertEqual(await self.db.get_state("next_poll"), idea)
+        self.channel.permissions_for.return_value.send_polls = True
+        await self.db.set_state(KEY, {"channel": 4, "enabled": True})
+        await Polls(self.bot).tick()
+        self.assertIsNone(await self.db.get_state("next_poll"))
+        self.assertEqual(self.channel.send.call_args.kwargs["poll"].question, idea["question"])

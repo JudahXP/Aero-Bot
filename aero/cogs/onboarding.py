@@ -34,8 +34,8 @@ class Onboarding(commands.Cog):
         if channel is None:
             return
         embed = embeds.blue(f"Welcome to {member.guild.name}!",
-                            f"{member.mention}, glad you're here. You're member **#{member.guild.member_count}**.")
-        embed.add_field(name="Getting started", value="Browse `/faq` or use `/ask` for server questions.")
+                            f"Glad you’re here! You’re member **#{member.guild.member_count:,}**.")
+        embed.add_field(name="Getting started", value="Browse `/faq` or ask a question with `/ask`.\nCheck your progress with `/rank`.")
         embed.set_thumbnail(url=member.display_avatar.url)
         await channel.send(content=member.mention, embed=embed,
                            allowed_mentions=discord.AllowedMentions(users=[member]))
