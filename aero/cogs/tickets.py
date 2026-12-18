@@ -39,11 +39,17 @@ class TicketPanelView(SafeView):
 
 
 async def open_ticket(interaction: discord.Interaction, category: str) -> None:
-    bot, db = interaction.client, interaction.client.db
+    db = interaction.client.db
     channel = interaction.channel
     if not isinstance(channel, discord.TextChannel):
         raise UserError("The ticket panel must be in a text channel.")
     await interaction.response.defer(ephemeral=True, thinking=True)
+    async with db.ticket_lock:
+        await create_support_ticket(interaction, category, channel)
+
+
+async def create_support_ticket(interaction, category, channel):
+    bot, db = interaction.client, interaction.client.db
     existing = await db.one("SELECT * FROM tickets WHERE guild_id=? AND user_id=? AND category=? AND status='open'",
                             interaction.guild_id, interaction.user.id, category)
     if existing and existing["channel_id"]:
@@ -61,7 +67,8 @@ async def open_ticket(interaction: discord.Interaction, category: str) -> None:
         raise UserError("Your ticket is already being created.") from None
     thread = None
     try:
-        thread = await channel.create_thread(name=f"{category}-{ticket_id:04d}", invitable=False,
+        number = ticket_id - await db.get_state("ticket_offset", 0)
+        thread = await channel.create_thread(name=f"{category}-{number:04d}", invitable=False,
                                              type=discord.ChannelType.private_thread,
                                              auto_archive_duration=10080)
         await thread.add_user(interaction.user)
@@ -85,6 +92,11 @@ async def open_ticket(interaction: discord.Interaction, category: str) -> None:
 
 async def open_interview(interaction, app, member, question):
     """Never invite an applicant to the staff review channel or copy the application."""
+    async with interaction.client.db.ticket_lock:
+        return await create_interview(interaction, app, member, question)
+
+
+async def create_interview(interaction, app, member, question):
     db = interaction.client.db
     parent = await get_channel(interaction.client, await db.get_state("outlast_interviews", 0))
     if (not isinstance(parent, discord.TextChannel) or parent.guild.id != interaction.guild_id
@@ -144,8 +156,8 @@ async def open_interview(interaction, app, member, question):
 
 async def current_ticket(interaction: discord.Interaction):
     row = await interaction.client.db.one("SELECT * FROM tickets WHERE channel_id=?", interaction.channel_id)
-    if row is None:
-        raise UserError("This isn't a ticket.")
+    if row is None or row["status"] != "open":
+        raise UserError("This is not an open ticket.")
     return row
 
 
@@ -193,11 +205,75 @@ class InterviewControls(TicketControlView):
         self.remove_item(self.summarize)
 
 
+async def sync_tickets(db, guild, actor_id, *, reset=False):
+    """Only close records after Discord confirms deletion or a locked archive."""
+    closed = failed = 0
+    async with db.ticket_lock:
+        rows = await db.all("SELECT * FROM tickets WHERE guild_id=? AND status='open'", guild.id)
+        for row in rows:
+            if row["channel_id"]:
+                try:
+                    thread = await guild.fetch_channel(row["channel_id"])
+                    if not isinstance(thread, discord.Thread) or not thread.is_private() or thread.guild.id != guild.id:
+                        failed += 1
+                        continue
+                    if not (thread.archived and thread.locked):
+                        if not reset:
+                            continue
+                        await thread.edit(locked=True, archived=True, reason=f"Ticket reset by {actor_id}")
+                except discord.NotFound:
+                    pass
+                except discord.HTTPException:
+                    failed += 1
+                    continue
+            await db.execute("UPDATE tickets SET status='closed',closed_at=?,closed_by=? WHERE id=? AND status='open'",
+                             time.time(), actor_id, row["id"])
+            closed += 1
+        if reset and not failed:
+            seq = await db.one("SELECT seq FROM sqlite_sequence WHERE name='tickets'")
+            await db.set_state("ticket_offset", seq["seq"] if seq else 0)
+    return closed, failed
+
+
 class Tickets(commands.Cog):
+    tickets = app_commands.Group(name="tickets", description="Manage support tickets and interviews")
     PERSISTENT_VIEWS = (TicketPanelView, CategoryView, TicketControlView)
 
     def __init__(self, bot) -> None:
         self.bot = bot
+
+    @tickets.command(name="list", description="Show open support tickets and interviews")
+    async def list_open(self, interaction: discord.Interaction, page: app_commands.Range[int, 1, 10000] = 1):
+        require_mod(interaction)
+        rows = await self.bot.db.all("SELECT * FROM tickets WHERE guild_id=? AND status='open' ORDER BY id",
+                                     interaction.guild_id)
+        pages = max(1, (len(rows) + 34) // 35)
+        if page > pages:
+            raise UserError(f"Choose a page from 1 to {pages}.")
+        lines = [f"<#{r['channel_id']}> · <@{r['user_id']}> · {r['category']}" for r in rows[(page-1)*35:page*35]]
+        await respond(interaction, embed=embeds.blue(f"Open tickets · {len(rows)}  |  Page {page}/{pages}",
+                      "\n".join(lines) or "No open tickets."))
+
+    @tickets.command(description="Reconcile missing or already locked tickets without closing active ones")
+    @admin_only()
+    async def refresh(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        closed, failed = await sync_tickets(self.bot.db, interaction.guild, interaction.user.id)
+        await respond(interaction, f"Reconciled {closed} records. Could not verify {failed}.")
+
+    @tickets.command(description="Archive all tickets and interviews and restart numbering at zero")
+    @admin_only()
+    @app_commands.describe(confirm="Type RESET to lock and archive all open support and interview threads")
+    async def reset(self, interaction: discord.Interaction, confirm: str):
+        if confirm != "RESET":
+            raise UserError("Review /tickets list first. Type RESET to archive all tickets and interviews.")
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        closed, failed = await sync_tickets(self.bot.db, interaction.guild, interaction.user.id, reset=True)
+        outcome = (f"{failed} unresolved. Numbering unchanged. Check permissions and retry."
+                   if failed else "Counter reset to zero. History preserved.")
+        await respond(interaction, f"Closed {closed}. {outcome}")
+        if moderation := self.bot.get_cog("Moderation"):
+            await moderation.log_action("Ticket reset", moderator=interaction.user.mention, closed=closed, failed=failed)
 
     @app_commands.command(name="ticketpanel", description="Post the ticket panel (admin)")
     @admin_only()

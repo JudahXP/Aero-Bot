@@ -60,6 +60,9 @@ CREATE TABLE IF NOT EXISTS outlast_decisions (
     application_id INTEGER NOT NULL REFERENCES outlast_applications(id),
     status TEXT NOT NULL, reviewer INTEGER NOT NULL, message TEXT NOT NULL, created_at REAL NOT NULL,
     PRIMARY KEY(application_id, status));
+CREATE TABLE IF NOT EXISTS outlast_history (
+    application_id INTEGER NOT NULL REFERENCES outlast_applications(id),
+    status TEXT NOT NULL, reviewer INTEGER NOT NULL, message TEXT NOT NULL, created_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS outlast_contestants (
     id INTEGER PRIMARY KEY AUTOINCREMENT, season_id INTEGER NOT NULL REFERENCES outlast_seasons(id),
     user_id INTEGER NOT NULL, ign TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'alive',
@@ -87,6 +90,7 @@ class Database:
         self.path = path
         self._conn: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
+        self.ticket_lock = asyncio.Lock()
 
     async def connect(self) -> None:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
@@ -235,6 +239,34 @@ class Database:
     async def contestant(self, season_id: int, user_id: int):
         return await self.one("SELECT * FROM outlast_contestants WHERE season_id=? AND user_id=?",
                               season_id, user_id)
+
+    async def reopen_application(self, guild_id, user_id, reviewer, reason):
+        """Return a decision to pending without losing previous decisions or votes."""
+        async with self.transaction() as db:
+            app = await (await db.execute(
+                "SELECT a.* FROM outlast_applications a JOIN outlast_seasons s ON s.id=a.season_id "
+                "WHERE s.guild_id=? AND s.status='active' AND a.user_id=?", (guild_id, user_id))).fetchone()
+            if not app or app["status"] not in ("accepted", "denied", "waitlist"):
+                raise ValueError("No decided application for that person this season.")
+            if app["status"] == "accepted":
+                args = (app["season_id"], user_id)
+                vote = await (await db.execute(
+                    "SELECT 1 FROM outlast_episodes WHERE season_id=? AND ? IN (player_a,player_b) "
+                    "AND status!='resolved'", args)).fetchone()
+                if vote:
+                    raise ValueError("Resolve this contestant’s current vote first.")
+                removed = await db.execute(
+                    "DELETE FROM outlast_contestants WHERE season_id=? AND user_id=? AND status='alive'", args)
+                if not removed.rowcount:
+                    raise ValueError("Cannot reopen an eliminated or missing contestant.")
+            await db.execute("INSERT INTO outlast_history SELECT * FROM outlast_decisions WHERE application_id=?",
+                             (app["id"],))
+            await db.execute("DELETE FROM outlast_decisions WHERE application_id=?", (app["id"],))
+            await db.execute("INSERT INTO outlast_history VALUES (?, 'reopened', ?, ?, ?)",
+                             (app["id"], reviewer, reason, time.time()))
+            await db.execute("UPDATE outlast_applications SET status='pending', reviewed_by=NULL WHERE id=?",
+                             (app["id"],))
+            return app
 
     async def review_application(self, app_id, reviewer, status, message):
         if status not in ("waitlist", "denied"):

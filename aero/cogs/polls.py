@@ -117,6 +117,53 @@ class Polls(commands.Cog):
             await self.bot.db.set_state("next_poll", None)
         await respond(interaction, "Automatic questions restored.")
 
+    async def fetch_poll(self, member, link=None):
+        state = await self.bot.db.get_state(KEY, {})
+        url = link or state.get("link", "")
+        match = re.fullmatch(r"https://(?:www\.)?discord.com/channels/(\d+)/(\d+)/(\d+)", url)
+        if not match or int(match[1]) != self.bot.config.guild_id:
+            raise UserError("Use a Discord message link to an Aero poll in this server.")
+        channel = await get_channel(self.bot, int(match[2]))
+        if not channel or channel.guild.id != self.bot.config.guild_id:
+            raise UserError("I can't access that poll channel.")
+        perms = channel.permissions_for(member)
+        if not (perms.view_channel and perms.read_message_history):
+            raise UserError("You need access to that poll channel.")
+        try:
+            message = await channel.fetch_message(int(match[3]))
+        except discord.NotFound:
+            raise UserError("That poll message was deleted.") from None
+        if message.author.id != self.bot.user.id or not message.poll:
+            raise UserError("Choose a poll posted by Aero.")
+        return message
+
+    @poll.command(description="Close the latest Aero poll early or specify its message link")
+    @admin_only()
+    async def end(self, interaction: discord.Interaction, link: str | None = None, pause: bool = False):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with self.lock:
+            message = await self.fetch_poll(interaction.user, link)
+            if not message.poll.is_finalised():
+                await message.end_poll()
+            if pause:
+                state = await self.bot.db.get_state(KEY, {})
+                state["enabled"] = False
+                await self.bot.db.set_state(KEY, state)
+        await respond(interaction, f"[Voting closed]({message.jump_url}). " +
+                      ("Daily polls paused." if pause else "The daily schedule is unchanged."))
+
+    @poll.command(description="See current vote totals for the latest Aero poll or a message link")
+    @admin_only()
+    async def results(self, interaction: discord.Interaction, link: str | None = None):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        message = await self.fetch_poll(interaction.user, link)
+        poll = message.poll
+        lines = [f"**{a.vote_count or 0}**  ·  {a.text}" for a in
+                 sorted(poll.answers, key=lambda a: a.vote_count or 0, reverse=True)]
+        card = embeds.blue(poll.question, "\n".join(lines))
+        card.add_field(name="Final" if poll.is_finalised() else "Live totals · approximate", value=f"[View poll]({message.jump_url})")
+        await respond(interaction, embed=card)
+
     @poll.command(name="pause", description="Stop future polls without closing the current vote")
     @admin_only()
     async def pause(self, interaction: discord.Interaction):
@@ -126,6 +173,18 @@ class Polls(commands.Cog):
             state["enabled"] = False
             await self.bot.db.set_state(KEY, state)
         await respond(interaction, "Automatic polls paused. Use /poll setup to resume.")
+
+    @poll.command(description="Resume daily polls in the saved channel")
+    @admin_only()
+    async def resume(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with self.lock:
+            state = await self.bot.db.get_state(KEY, {})
+            if not state.get("channel"):
+                raise UserError("Pick a channel with /poll setup first.")
+            state["enabled"] = True
+            await self.bot.db.set_state(KEY, state)
+        await respond(interaction, embed=self.summary(state))
 
     @poll.command(name="status", description="Check the next poll time and last post")
     @admin_only()

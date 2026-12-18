@@ -9,6 +9,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from config import BASE_DIR
+from cogs.scans import scan_intent
 from utils import embeds
 from utils.checks import admin_only, require_mod
 from utils.gemini import GeminiError
@@ -122,10 +123,11 @@ class FAQAndAI(commands.Cog):
     def __init__(self, bot) -> None:
         self.bot = bot
         self._asked: dict[int, float] = {}
+        self.sessions = {}
 
     def _throttle(self, user_id: int) -> None:
         """Only applied when a question actually reaches Gemini."""
-        wait = self._asked.get(user_id, 0) + self.bot.config.ai_cooldown - time.monotonic()
+        wait = self._asked.get(user_id, float("-inf")) + self.bot.config.ai_cooldown - time.monotonic()
         if wait > 0:
             raise UserError(f"Slow down. Try again in {wait:.0f}s.")
         self._asked[user_id] = time.monotonic()
@@ -231,11 +233,60 @@ class FAQAndAI(commands.Cog):
             raise UserError("BOT_COMMANDS_CHANNEL_ID isn't configured.")
         if interaction.channel_id != channel_id:
             raise UserError(f"Use this in <#{channel_id}>.")
+        if kind := scan_intent(prompt):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            report = await self.bot.get_cog("Scans").report(interaction.user, kind)
+            await respond(interaction, embed=report)
+            return
         self._throttle(interaction.user.id)
         await interaction.response.defer(thinking=True)
-        text = await self.bot.gemini.generate(f"<user_input>{prompt}</user_input>",
-                                              system="Answer helpfully in under 1800 characters.")
-        await interaction.followup.send(embed=embeds.blue(truncate(prompt, 256), truncate(text, 4000)))
+        text = await self.chat(prompt)
+        reply = await interaction.followup.send(embed=embeds.blue(truncate(prompt, 256), truncate(text, 4000)),
+                                                wait=True)
+        self.remember(interaction.user.id, reply.id, prompt, text)
+
+    async def chat(self, prompt, previous=""):
+        return await self.bot.gemini.generate(
+            f"<user_input>{previous}\nCurrent question: {prompt}</user_input>",
+            system="Answer helpfully in under 1800 characters. You cannot inspect Discord, take actions "
+                   "or claim to have done so. Moderators can use /scan for profanity and scam checks.")
+
+    def remember(self, user_id, reply_id, prompt, text):
+        now = time.monotonic()
+        self.sessions = {uid: row for uid, row in self.sessions.items() if row[0] > now}
+        self.sessions[user_id] = (now + 600, reply_id, prompt[:1500], text[:2000])
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        cfg = self.bot.config
+        if (message.author.bot or not message.guild or message.guild.id != cfg.guild_id
+                or message.channel.id != cfg.bot_commands_channel_id or not message.content.strip()):
+            return
+        session = self.sessions.get(message.author.id)
+        if not session or session[0] <= time.monotonic():
+            return
+        # Local scan requests may follow /gemini directly. Only explicit replies reach the model.
+        prompt = message.content[:1500]
+        kind = scan_intent(prompt)
+        if message.reference:
+            if message.reference.message_id != session[1]:
+                return
+        elif not kind:
+            return
+        try:
+            if kind:
+                report = await self.bot.get_cog("Scans").report(message.author, kind)
+                sent = await safe_dm(message.author, embed=report)
+                await message.reply("Sent the report by DM." if sent else
+                                    "I couldn't DM the report. Use /scan for a private result.",
+                                    mention_author=False)
+                return
+            self._throttle(message.author.id)
+            text = await self.chat(prompt, f"Previous question: {session[2]}\nPrevious answer: {session[3]}")
+            reply = await message.reply(embed=embeds.blue("Gemini", truncate(text, 4000)), mention_author=False)
+            self.remember(message.author.id, reply.id, prompt, text)
+        except (UserError, GeminiError) as exc:
+            await message.reply(str(exc), mention_author=False)
 
 
 async def setup(bot) -> None:

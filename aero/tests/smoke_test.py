@@ -17,6 +17,7 @@ os.environ.setdefault("GUILD_ID", "1")
 import discord  # noqa: E402
 
 from bot import EXTENSIONS, AeroBot  # noqa: E402
+from cogs.guide import sections  # noqa: E402
 from cogs.giveaways import weighted_sample  # noqa: E402
 from cogs.leveling import level_from_xp  # noqa: E402
 from cogs.moderation import scam_link_reason  # noqa: E402
@@ -51,6 +52,12 @@ async def main() -> None:
                         "giveaway", "ticketpanel", "giveawayreroll", "poll"}
             assert expected <= names, expected - names
 
+            assert {"help", "tickets", "scan"} <= names
+            guide = sections(bot.tree)
+            assert len([c for group in guide.values() for c in group]) == len(
+                [c for c in bot.tree.walk_commands() if isinstance(c, discord.app_commands.Command)])
+            assert all(len(group) <= 25 for group in guide.values())
+            assert "outlast reopen" in {c.qualified_name for c in guide["Outlast applications"]}
             db = bot.db
             await db.start_season(1, None)
             season = await db.active_season(1)
