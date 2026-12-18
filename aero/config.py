@@ -81,10 +81,6 @@ class Config:
     tiktok_role_id: int = 0
     tiktok_channel_id: int = 0
     tiktok_username: str = ""
-    tiktok_access_token: str = ""
-    tiktok_client_key: str = ""
-    tiktok_client_secret: str = ""
-    tiktok_refresh_token: str = ""
     level_roles: dict[int, int] = field(default_factory=dict)
 
     server_name: str = "Aero"
@@ -141,10 +137,6 @@ def load_config() -> Config:
         gemini_model=_str("GEMINI_MODEL", "gemini-3.5-flash-lite"),
         youtube_channel_id=_str("YOUTUBE_CHANNEL_ID"),
         tiktok_username=_str("TIKTOK_USERNAME").lstrip("@").lower(),
-        tiktok_access_token=_str("TIKTOK_ACCESS_TOKEN"),
-        tiktok_client_key=_str("TIKTOK_CLIENT_KEY"),
-        tiktok_client_secret=_str("TIKTOK_CLIENT_SECRET"),
-        tiktok_refresh_token=_str("TIKTOK_REFRESH_TOKEN"),
         youtube_api_key=_str("YOUTUBE_API_KEY"),
         live_check_enabled=_bool("LIVE_CHECK_ENABLED", True),
         level_roles={int(k): v for k, v in _pairs("LEVEL_ROLES", "") if k.isdigit()},

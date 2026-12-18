@@ -14,6 +14,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from config import BASE_DIR
+from cogs.tickets import open_interview
 from utils import embeds
 from utils.checks import admin_only, require_mod, is_mod
 from utils.helpers import get_channel, get_member, parse_duration, safe_dm, truncate
@@ -82,7 +83,7 @@ def application_card(app):
     card.add_field(name="Weekend availability", value=app["availability"], inline=False)
     card.add_field(name="Mic and recording", value=app["recording"], inline=False)
     view = SafeView()
-    for action in ("accept", "waitlist", "deny"):
+    for action in ("accept", "waitlist", "deny", "interview"):
         if action != "waitlist" or app["status"] == "pending":
             view.add_item(ApplicationButton(action, app["id"]))
     return card, view
@@ -108,8 +109,12 @@ class ApplicationModal(SafeModal, title="Apply for Outlast"):
     tz = discord.ui.TextInput(label="Timezone", placeholder="e.g. EST, UTC+1", max_length=50)
     availability = discord.ui.TextInput(label="Weekend availability", style=discord.TextStyle.paragraph,
                                         max_length=500)
-    recording = discord.ui.TextInput(label="Mic / recording setup", style=discord.TextStyle.paragraph,
+    recording = discord.ui.TextInput(label="Microphone and audio setup", style=discord.TextStyle.paragraph,
                                      max_length=500)
+
+    quality = discord.ui.TextInput(label="Can you record quality gameplay if needed?",
+                                   placeholder="Yes, no or unsure. Include resolution, FPS and whether you can capture clear audio.",
+                                   style=discord.TextStyle.paragraph, max_length=400)
 
     def __init__(self, season_id: int) -> None:
         super().__init__()
@@ -125,14 +130,14 @@ class ApplicationModal(SafeModal, title="Apply for Outlast"):
         season = await bot.db.active_season(interaction.guild_id)
         if not season or season["id"] != self.season_id or await bot.db.get_state(f"applications_closed:{self.season_id}"):
             raise UserError("Applications have closed for this season.")
-        if not all(field.value.strip() for field in (self.tz, self.availability, self.recording)):
+        if not all(field.value.strip() for field in (self.tz, self.availability, self.recording, self.quality)):
             raise UserError("Please fill in every answer.")
         try:
             app_id, _ = await bot.db.execute(
                 "INSERT INTO outlast_applications (season_id,user_id,ign,timezone,availability,recording,created_at) "
                 "VALUES (?,?,?,?,?,?,?)",
                 self.season_id, interaction.user.id, ign, self.tz.value, self.availability.value,
-                self.recording.value, time.time())
+                f"{self.recording.value}\n\n**Recording availability and quality**\n{self.quality.value}", time.time())
         except sqlite3.IntegrityError:
             raise UserError("You already applied this season.") from None
 
@@ -152,12 +157,12 @@ class ApplicationModal(SafeModal, title="Apply for Outlast"):
 
 
 class ApplicationButton(discord.ui.DynamicItem[discord.ui.Button],
-                        template=r"outlast:app:(?P<action>accept|waitlist|deny):(?P<id>\d+)"):
+                        template=r"outlast:app:(?P<action>accept|waitlist|deny|interview):(?P<id>\d+)"):
     STYLES = {"accept": discord.ButtonStyle.success, "waitlist": discord.ButtonStyle.secondary,
-              "deny": discord.ButtonStyle.danger}
+              "deny": discord.ButtonStyle.danger, "interview": discord.ButtonStyle.primary}
 
     def __init__(self, action: str, app_id: int) -> None:
-        super().__init__(discord.ui.Button(label=action.title(), style=self.STYLES[action],
+        super().__init__(discord.ui.Button(label="Open interview" if action == "interview" else action.title(), style=self.STYLES[action],
                                            custom_id=f"outlast:app:{action}:{app_id}"))
         self.action, self.app_id = action, app_id
 
@@ -170,11 +175,47 @@ class ApplicationButton(discord.ui.DynamicItem[discord.ui.Button],
         require_mod(interaction)
         if (await review_channel(interaction)).id != interaction.channel_id:
             raise UserError("Use /outlast review to reopen this application in the staff channel.")
+        await interaction.response.send_modal(DecisionModal(self.action, self.app_id, interaction.message))
+
+
+class DecisionModal(SafeModal):
+    def __init__(self, action, app_id, card):
+        interview = action == "interview"
+        super().__init__(title="Ask the applicant" if interview else f"{action.title()} application #{app_id}")
+        self.action, self.app_id, self.card = action, app_id, card
+        self.feedback = discord.ui.TextInput(
+            label="Interview question" if interview else "Message to applicant (optional)",
+            placeholder="What would you like to clarify?" if interview else "Explain the decision or share next steps.",
+            required=interview, max_length=900, style=discord.TextStyle.paragraph)
+        self.add_item(self.feedback)
+
+    async def on_submit(self, interaction):
+        require_mod(interaction)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if (await review_channel(interaction)).id != interaction.channel_id:
+            raise UserError("Use /outlast review in the current review channel.")
         bot, note = interaction.client, ""
-        await interaction.response.defer()
+        feedback = self.feedback.value.strip()
+        app = await bot.db.one(
+            "SELECT a.* FROM outlast_applications a JOIN outlast_seasons s ON a.season_id=s.id "
+            "WHERE a.id=? AND s.guild_id=? AND s.status='active' AND a.status IN ('pending','waitlist')",
+            self.app_id, interaction.guild_id)
+        if not app:
+            raise UserError("This application is no longer open.")
+        if app["user_id"] == interaction.user.id:
+            raise UserError("Another moderator must review your own application.")
+        if self.action == "interview":
+            if not feedback:
+                raise UserError("Add a question first.")
+            member = await get_member(interaction.guild, app["user_id"])
+            if member is None:
+                raise UserError("The applicant is no longer in this server.")
+            thread = await open_interview(interaction, app, member, feedback)
+            await respond(interaction, f"Question sent in {thread.mention}. The application remains open.")
+            return
         if self.action == "accept":
             app, reason = await bot.db.accept_application(self.app_id, interaction.user.id,
-                                                          bot.config.max_contestants)
+                                                          bot.config.max_contestants, feedback)
             if app is None:
                 raise UserError(reason)
             member = await get_member(interaction.guild, app["user_id"])
@@ -184,16 +225,9 @@ class ApplicationButton(discord.ui.DynamicItem[discord.ui.Button],
             status, colour = "Accepted", embeds.GREEN
             message = "You're **in** Outlast! Watch for weekend session pings."
         else:
-            status, allowed = (("waitlist", ("pending",)) if self.action == "waitlist"
-                               else ("denied", ("pending", "waitlist")))
-            marks = ",".join("?" * len(allowed))
-            _, changed = await bot.db.execute(
-                f"UPDATE outlast_applications SET status=?, reviewed_by=? WHERE id=? AND status IN ({marks}) "
-                "AND season_id IN (SELECT id FROM outlast_seasons WHERE status='active')",
-                status, interaction.user.id, self.app_id, *allowed)
-            if not changed:
+            status = "waitlist" if self.action == "waitlist" else "denied"
+            if not await bot.db.review_application(self.app_id, interaction.user.id, status, feedback):
                 raise UserError("That application was already decided.")
-            app = await bot.db.one("SELECT * FROM outlast_applications WHERE id=?", self.app_id)
             colour = embeds.GOLD if status == "waitlist" else embeds.RED
             message = ("You're on the Outlast **waitlist**. We'll message you if a spot opens."
                        if status == "waitlist" else
@@ -201,19 +235,29 @@ class ApplicationButton(discord.ui.DynamicItem[discord.ui.Button],
             status = "Waitlisted" if status == "waitlist" else "Denied"
 
         user = bot.get_user(app["user_id"]) or await get_member(interaction.guild, app["user_id"])
-        if not user or not await safe_dm(user, embed=embeds.build(f"✨ Outlast  ·  {status}", message, colour=colour)):
-            note += " (couldn't DM them)"
-        embed = interaction.message.embeds[0]
+        notice = embeds.build(f"✨ Outlast  ·  {status}", message, colour=colour)
+        if feedback:
+            notice.add_field(name="Message from staff", value=feedback, inline=False)
+        if not user or not await safe_dm(user, embed=notice):
+            note += " (DM unavailable, saved to /outlast status)"
+        embed, view = application_card(app)
         embed.title = f"✨ Outlast  ·  {status}"
         embed.description = f"<@{app['user_id']}>  •  Application #{self.app_id}"
         embed.colour = colour
+        if feedback:
+            embed.add_field(name="Sent to applicant", value=feedback, inline=False)
         embed.set_footer(text=f"{status} by {interaction.user}{note}")
-        view = None
         if status == "Waitlisted":
             view = SafeView()
-            view.add_item(ApplicationButton("accept", self.app_id))
-            view.add_item(ApplicationButton("deny", self.app_id))
-        await interaction.edit_original_response(embed=embed, view=view)
+            for action in ("accept", "deny", "interview"):
+                view.add_item(ApplicationButton(action, self.app_id))
+        else:
+            view = None
+        try:
+            await self.card.edit(embed=embed, view=view)
+        except discord.HTTPException:
+            note += " (could not refresh review card)"
+        await respond(interaction, f"Application #{self.app_id} · {status}{note}")
 
 
 class ApplyView(SafeView):
@@ -287,7 +331,7 @@ class Outlast(commands.Cog):
                            "One spot at the top. Can you survive the twists, win the challenges "
                            "and outlast the other players in Minecraft?")
         card.add_field(name="Before you apply", inline=False,
-                       value="Have your Minecraft name, time zone, weekend availability and mic setup ready.")
+                       value="Have your Minecraft name, time zone, weekend availability and mic setup ready. Tell us if you can record clear gameplay and audio.")
         card.add_field(name="What happens next?", inline=False,
                        value="Staff review your answers privately. We’ll DM your decision. "
                              "Use `/outlast status` to check your application.")
@@ -312,6 +356,14 @@ class Outlast(commands.Cog):
         await self.bot.db.set_state("outlast_reviews", channel.id)
         await respond(interaction, f"Applications will go to {channel.mention}. Check that only staff have access.")
 
+    @outlast.command(description="Choose the text channel for private applicant interviews")
+    @admin_only()
+    async def interviews(self, interaction: discord.Interaction, channel: discord.TextChannel):
+        if channel.id == (await review_channel(interaction)).id:
+            raise UserError("Choose a separate channel applicants can access.")
+        await self.bot.db.set_state("outlast_interviews", channel.id)
+        await respond(interaction, f"Private interview threads will open under {channel.mention}.")
+
     @outlast.command(description="Check your own application privately")
     async def status(self, interaction: discord.Interaction):
         season = await self._season(interaction.guild_id)
@@ -321,8 +373,18 @@ class Outlast(commands.Cog):
             raise UserError("No application this season. Use /outlast apply when applications are open.")
         label = "Waitlisted" if app["status"] == "waitlist" else app["status"].title()
         colour = {"accepted": embeds.GREEN, "denied": embeds.RED}.get(app["status"], embeds.GOLD)
-        await respond(interaction, embed=embeds.build(f"✨ Outlast  ·  {label}",
-                      f"**{season['name']}**  •  `{app['ign']}`\nSubmitted <t:{int(app['created_at'])}:R>", colour=colour))
+        card = embeds.build(f"✨ Outlast  ·  {label}",
+                            f"**{season['name']}**  •  `{app['ign']}`\nSubmitted <t:{int(app['created_at'])}:R>", colour=colour)
+        decision = await self.bot.db.one("SELECT * FROM outlast_decisions WHERE application_id=? AND status=?",
+                                         app["id"], app["status"])
+        if decision and decision["message"]:
+            card.add_field(name="Message from staff", value=decision["message"], inline=False)
+        ticket = await self.bot.db.one("SELECT channel_id FROM tickets WHERE guild_id=? AND user_id=? "
+                                       "AND category=? AND status='open'", interaction.guild_id,
+                                       interaction.user.id, f"outlast:{app['id']}")
+        if ticket and ticket["channel_id"]:
+            card.add_field(name="Private interview", value=f"<#{ticket['channel_id']}>")
+        await respond(interaction, embed=card)
 
     @outlast.command(description="See the current application queue privately (staff)")
     async def queue(self, interaction: discord.Interaction):

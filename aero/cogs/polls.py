@@ -19,7 +19,7 @@ from utils.helpers import get_channel, normalize_question, role_ping
 from utils.ui import UserError, respond
 
 log = logging.getLogger("aero.polls")
-PERIOD = timedelta(days=3)
+PERIOD = timedelta(days=1)
 KEY = "community_polls"
 BACKUPS = {
     "Which biome would you build a starter base in?": ["Cherry grove", "Desert", "Taiga", "Jungle"],
@@ -29,21 +29,29 @@ BACKUPS = {
     "Pick a soundtrack for your next gaming session.": ["Lo-fi", "Rock", "Electronic", "Game music"],
     "Which pet would you bring on a space mission?": ["Cat", "Dog", "Parrot", "Tiny dragon"],
     "How would you spend a bonus hour this weekend?": ["Play a game", "Go outside", "Create something", "Nap"],
+    "You have one inventory slot left. What comes along?": ["Water bucket", "Golden apple", "Ender pearl", "Boat"],
+    "Which Outlast twist would shake up a round most?": ["Secret ally", "Team swap", "No crafting", "Shared health"],
+    "What would you build in a community world?": ["Spawn town", "Railway", "Theme park", "Secret base"],
+    "Pick a stream theme for a rainy night.": ["Cozy building", "Horror maps", "Viewer games", "Hardcore survival"],
+    "Which skill would you instantly master?": ["Editing", "Redstone", "Parkour", "Drawing"],
+    "Pick your ideal co-op teammate.": ["Strategist", "Builder", "Explorer", "Comic relief"],
     "Which challenge would you watch first?": ["Speedrun", "Build battle", "Survival race", "Puzzle hunt"],
 }
 
 
+def valid_idea(idea: PollIdea, recent: list[str]) -> bool:
+    q, options = idea.question, idea.choices
+    keys = {normalize_question(x) for x in options}
+    return (2 <= len(options) <= 5 and len(keys) == len(options) and "" not in keys
+            and normalize_question(q) not in {normalize_question(x) for x in recent} | {""}
+            and len(q) <= 200 and all(len(x) <= 55 for x in options)
+            and not re.search(r"[@<>\n\r]|https?:|www\.|discord\.gg|\w+\.\w+", " ".join([q, *options]), re.I))
+
+
 def choose(idea: PollIdea | None, recent: list[str]) -> PollIdea:
+    if idea and valid_idea(idea, recent):
+        return PollIdea(question=idea.question.strip(), choices=[x.strip() for x in idea.choices])
     seen = {normalize_question(q) for q in recent}
-    if idea:
-        q = idea.question.strip()
-        options = [x.strip() for x in idea.choices]
-        keys = {normalize_question(x) for x in options}
-        if (2 <= len(options) <= 5 and len(keys) == len(options) and "" not in keys
-                and normalize_question(q) not in seen | {""} and len(q) <= 200
-                and all(len(x) <= 55 for x in options)
-                and not re.search(r"[@<>\n\r]|https?:|www\.|discord\.gg|\w+\.\w+", " ".join([q, *options]), re.I)):
-            return PollIdea(question=q, choices=options)
     q = random.choice([q for q in BACKUPS if normalize_question(q) not in seen])
     return PollIdea(question=q, choices=BACKUPS[q])
 
@@ -63,12 +71,18 @@ class Polls(commands.Cog):
         self.lock = asyncio.Lock()
 
     async def cog_load(self):
+        # Older schedules stored the end of a 72-hour interval.
+        state = await self.bot.db.get_state(KEY, {})
+        if "next" in state and "daily" not in state:
+            state["next"] -= 2 * 86400
+            state["daily"] = True
+            await self.bot.db.set_state(KEY, state)
         self.scheduler.start()
 
     async def cog_unload(self):
         self.scheduler.cancel()
 
-    @poll.command(name="setup", description="Start or move the three-day community poll")
+    @poll.command(name="setup", description="Start or move the daily community poll")
     @admin_only()
     async def configure(self, interaction: discord.Interaction, channel: discord.TextChannel):
         if not can_post(channel, self.bot.config.guild_id):
@@ -81,6 +95,27 @@ class Polls(commands.Cog):
             state.pop("retry", None)
             await self.bot.db.set_state(KEY, state)
         await respond(interaction, embed=self.summary(state))
+
+    @poll.command(name="queue", description="Set the next daily poll with 2–5 choices separated by |")
+    @admin_only()
+    async def queue(self, interaction: discord.Interaction, question: app_commands.Range[str, 3, 200],
+                    choices: app_commands.Range[str, 3, 300]):
+        idea = PollIdea(question=question.strip(), choices=[x.strip() for x in choices.split("|")])
+        if not valid_idea(idea, []):
+            raise UserError("Use 2–5 distinct options up to 55 characters each. Avoid links, line breaks and mentions.")
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with self.lock:
+            await self.bot.db.set_state("next_poll", idea.model_dump())
+        await respond(interaction, embed=embeds.blue("Next daily poll", idea.question + "\n\n" +
+                      "\n".join(f"• {x}" for x in idea.choices)))
+
+    @poll.command(name="unqueue", description="Return the next poll to automatic selection")
+    @admin_only()
+    async def unqueue(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with self.lock:
+            await self.bot.db.set_state("next_poll", None)
+        await respond(interaction, "Automatic questions restored.")
 
     @poll.command(name="pause", description="Stop future polls without closing the current vote")
     @admin_only()
@@ -95,14 +130,19 @@ class Polls(commands.Cog):
     @poll.command(name="status", description="Check the next poll time and last post")
     @admin_only()
     async def status(self, interaction: discord.Interaction):
-        await respond(interaction, embed=self.summary(await self.bot.db.get_state(KEY, {})))
+        card = self.summary(await self.bot.db.get_state(KEY, {}))
+        if queued := await self.bot.db.get_state("next_poll"):
+            card.add_field(name="Queued question", value=queued["question"], inline=False)
+        await respond(interaction, embed=card)
 
     def summary(self, state):
         if not state.get("enabled"):
             return embeds.blue("Community polls  ·  Off", "Choose a channel with `/poll setup`.")
         due = int(max(state.get("next", 0), state.get("retry", 0)))
         when = f"<t:{due}:R>" if due > time.time() else "Next minute"
-        card = embeds.blue("Community polls  ·  Every 3 days", f"<#{state['channel']}>  •  Next attempt {when}")
+        card = embeds.blue("Community polls  ·  Daily", f"<#{state['channel']}>  •  Next attempt {when}")
+        role = self.bot.config.polls_role_id
+        card.add_field(name="Notifications", value=f"<@&{role}>" if role else "Set POLLS_ROLE_ID to enable pings.")
         if state.get("link"):
             card.add_field(name="Latest poll", value=f"[{state['recent'][-1]}]({state['link']})", inline=False)
         if state.get("error"):
@@ -130,11 +170,15 @@ class Polls(commands.Cog):
         if not can_post(channel, self.bot.config.guild_id):
             state["error"] = "Check the channel and Aero’s Send Polls permission."
         else:
-            try:
-                idea = await self.bot.gemini.poll(recent)
-            except GeminiError:
-                idea = None
-            idea = choose(idea, recent)
+            queued = await self.bot.db.get_state("next_poll")
+            if queued:
+                idea = PollIdea.model_validate(queued)
+            else:
+                try:
+                    idea = await self.bot.gemini.poll(recent)
+                except GeminiError:
+                    idea = None
+                idea = choose(idea, recent)
             poll = discord.Poll(question=idea.question, duration=PERIOD)
             for option in idea.choices:
                 poll.add_answer(text=option)
@@ -143,9 +187,11 @@ class Polls(commands.Cog):
             except discord.HTTPException as exc:
                 state["error"] = f"Discord rejected the poll (code {exc.code})."
             else:
-                await self.bot.db.set_state(KEY, dict(enabled=True, channel=channel.id, link=message.jump_url,
+                await self.bot.db.set_state(KEY, dict(enabled=True, daily=True, channel=channel.id, link=message.jump_url,
                                                       recent=recent[-5:] + [idea.question],
                                                       next=time.time() + PERIOD.total_seconds()))
+                if queued:
+                    await self.bot.db.set_state("next_poll", None)
                 return
         state["retry"] = time.time() + 900
         await self.bot.db.set_state(KEY, state)

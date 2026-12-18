@@ -10,7 +10,7 @@ from discord.ext import commands
 
 from utils import embeds
 from utils.checks import admin_only, is_mod, require_mod
-from utils.helpers import truncate
+from utils.helpers import get_channel, safe_dm, truncate
 from utils.ui import SafeView, UserError, respond
 
 CATEGORIES = {"support": "Support", "sponsor": "Sponsorship inquiry", "appeal": "Ban / timeout appeal"}
@@ -83,6 +83,65 @@ async def open_ticket(interaction: discord.Interaction, category: str) -> None:
     await respond(interaction, f"Your ticket: {thread.mention}")
 
 
+async def open_interview(interaction, app, member, question):
+    """Never invite an applicant to the staff review channel or copy the application."""
+    db = interaction.client.db
+    parent = await get_channel(interaction.client, await db.get_state("outlast_interviews", 0))
+    if (not isinstance(parent, discord.TextChannel) or parent.guild.id != interaction.guild_id
+            or parent.id == interaction.channel_id):
+        raise UserError("Have an admin choose a text channel with /outlast interviews first.")
+    for person in (member, interaction.user, interaction.guild.me):
+        perms = parent.permissions_for(person)
+        if not (perms.view_channel and perms.send_messages_in_threads and perms.read_message_history):
+            raise UserError("Applicant, reviewer and Aero need channel access, thread replies and message history.")
+    perms = parent.permissions_for(interaction.guild.me)
+    if not (perms.create_private_threads and perms.manage_threads and perms.embed_links):
+        raise UserError("Aero needs Create Private Threads, Manage Threads and Embed Links.")
+    category = f"outlast:{app['id']}"
+    existing = await db.one("SELECT * FROM tickets WHERE guild_id=? AND user_id=? AND category=? AND status='open'",
+                            interaction.guild_id, member.id, category)
+    if existing:
+        if not existing["channel_id"]:
+            raise UserError("An interview is already being opened.")
+        try:
+            thread = await interaction.guild.fetch_channel(existing["channel_id"])
+        except discord.NotFound:
+            await db.execute("UPDATE tickets SET status='closed',closed_at=? WHERE id=?", time.time(), existing["id"])
+        else:
+            if thread.archived:
+                await thread.edit(archived=False)
+            await thread.add_user(interaction.user)
+            await thread.send(embed=embeds.gold("✨ Follow-up question", question))
+            return thread
+    try:
+        ticket_id, _ = await db.execute(
+            "INSERT INTO tickets (guild_id,user_id,category,created_at) VALUES (?,?,?,?)",
+            interaction.guild_id, member.id, category, time.time())
+    except sqlite3.IntegrityError:
+        raise UserError("Another reviewer is opening this interview.") from None
+    thread = None
+    try:
+        thread = await parent.create_thread(name=f"outlast-{app['id']}", invitable=False,
+                                            type=discord.ChannelType.private_thread, auto_archive_duration=1440)
+        await thread.add_user(interaction.user)
+        await thread.add_user(member)
+        card = embeds.gold("✨ Outlast interview", question)
+        card.add_field(name="What happens next?", value="Reply here. Your application stays open until staff decide.")
+        await thread.send(embed=card, view=InterviewControls(), allowed_mentions=discord.AllowedMentions.none())
+        await db.execute("UPDATE tickets SET channel_id=? WHERE id=?", thread.id, ticket_id)
+    except Exception:
+        await db.execute("DELETE FROM tickets WHERE id=?", ticket_id)
+        if thread:
+            try:
+                await thread.delete()
+            except discord.HTTPException:
+                pass
+        raise
+    await safe_dm(member, embed=embeds.gold("✨ Outlast  ·  Staff have a question",
+                  f"{question}\n\n[Reply in your private interview]({thread.jump_url})"))
+    return thread
+
+
 async def current_ticket(interaction: discord.Interaction):
     row = await interaction.client.db.one("SELECT * FROM tickets WHERE channel_id=?", interaction.channel_id)
     if row is None:
@@ -113,6 +172,8 @@ class TicketControlView(SafeView):
         require_mod(interaction)
         ticket = await current_ticket(interaction)
         await interaction.response.defer(ephemeral=True, thinking=True)
+        if ticket["category"] not in CATEGORIES:
+            raise UserError("Interview transcripts stay in Discord.")
         messages = [m async for m in interaction.channel.history(limit=300)]
         lines = [f"{m.author.display_name}: {m.clean_content}" + (" [attachment]" if m.attachments else "")
                  for m in reversed(messages) if not m.author.bot and (m.content or m.attachments)]
@@ -124,6 +185,12 @@ class TicketControlView(SafeView):
             system=f"Summarize this {CATEGORIES[ticket['category']]} ticket for moderators: the issue, key facts, "
                    "what's been done and open next steps. Do not decide appeals. Under 1500 characters.")
         await respond(interaction, embed=embeds.blue("Ticket summary", truncate(summary, 4000)))
+
+
+class InterviewControls(TicketControlView):
+    def __init__(self):
+        super().__init__()
+        self.remove_item(self.summarize)
 
 
 class Tickets(commands.Cog):
