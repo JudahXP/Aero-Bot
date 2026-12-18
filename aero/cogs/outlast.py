@@ -83,7 +83,7 @@ def application_card(app):
     card.add_field(name="Weekend availability", value=app["availability"], inline=False)
     card.add_field(name="Mic and recording", value=app["recording"], inline=False)
     view = SafeView()
-    for action in ("accept", "waitlist", "deny", "interview"):
+    for action in ("interview", "accept", "waitlist", "deny"):
         if action != "waitlist" or app["status"] == "pending":
             view.add_item(ApplicationButton(action, app["id"]))
     return card, view
@@ -249,7 +249,7 @@ class DecisionModal(SafeModal):
         embed.set_footer(text=f"{status} by {interaction.user}{note}")
         if status == "Waitlisted":
             view = SafeView()
-            for action in ("accept", "deny", "interview"):
+            for action in ("interview", "accept", "deny"):
                 view.add_item(ApplicationButton(action, self.app_id))
         else:
             view = None
@@ -377,6 +377,10 @@ class Outlast(commands.Cog):
                             f"**{season['name']}**  •  `{app['ign']}`\nSubmitted <t:{int(app['created_at'])}:R>", colour=colour)
         decision = await self.bot.db.one("SELECT * FROM outlast_decisions WHERE application_id=? AND status=?",
                                          app["id"], app["status"])
+        if app["status"] == "pending":
+            decision = await self.bot.db.one(
+                "SELECT message FROM outlast_history WHERE application_id=? AND status='reopened' "
+                "ORDER BY created_at DESC LIMIT 1", app["id"])
         if decision and decision["message"]:
             card.add_field(name="Message from staff", value=decision["message"], inline=False)
         ticket = await self.bot.db.one("SELECT channel_id FROM tickets WHERE guild_id=? AND user_id=? "
@@ -412,6 +416,54 @@ class Outlast(commands.Cog):
         card, view = application_card(app)
         await channel.send(embed=card, view=view)
         await respond(interaction, f"Sent to {channel.mention}.")
+
+    @outlast.command(description="Undo an acceptance, denial or waitlist and return the applicant to review")
+    @admin_only()
+    async def reopen(self, interaction: discord.Interaction, applicant: discord.User,
+                     reason: app_commands.Range[str, 1, 600]):
+        if applicant.id == interaction.user.id or not reason.strip():
+            raise UserError("Choose another applicant and give a reason they can read.")
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        channel = await review_channel(interaction)
+        try:
+            old = await self.bot.db.reopen_application(interaction.guild_id, applicant.id,
+                                                        interaction.user.id, reason)
+        except ValueError as exc:
+            raise UserError(str(exc)) from exc
+        notes = ["Application reopened."]
+        if old["status"] == "accepted":
+            member = await get_member(interaction.guild, applicant.id)
+            if member and not await set_roles(member, remove=self.bot.config.contestant_role_id):
+                notes.append("Remove the contestant role manually.")
+        app = await self.bot.db.one("SELECT * FROM outlast_applications WHERE id=?", old["id"])
+        card, view = application_card(app)
+        card.add_field(name=f"Reopened by {interaction.user} · previously {old['status']}", value=reason, inline=False)
+        try:
+            await channel.send(embed=card, view=view)
+        except discord.HTTPException:
+            notes.append("Use /outlast review to repost the card.")
+        notice = embeds.gold("✨ Outlast  ·  Application reopened",
+                             f"Your previous decision ({old['status']}) has been withdrawn. "
+                             "Staff will review your application again. Check `/outlast status` for updates.")
+        notice.add_field(name="Message from staff", value=reason)
+        if not await safe_dm(applicant, embed=notice):
+            notes.append("DM unavailable.")
+        await respond(interaction, " ".join(notes))
+
+    @outlast.command(description="View the decision history for this season’s application (staff)")
+    async def history(self, interaction: discord.Interaction, applicant: discord.User):
+        require_mod(interaction)
+        season = await self._season(interaction.guild_id)
+        rows = await self.bot.db.all(
+            "SELECT h.* FROM (SELECT * FROM outlast_history UNION ALL SELECT * FROM outlast_decisions) h "
+            "JOIN outlast_applications a ON a.id=h.application_id WHERE a.season_id=? AND a.user_id=? "
+            "ORDER BY h.created_at DESC LIMIT 5", season["id"], applicant.id)
+        card = embeds.gold("✨ Outlast  ·  Recent decisions", applicant.mention if rows else "No decisions yet.")
+        for row in rows:
+            card.add_field(name=row["status"].title(),
+                           value=f"<@{row['reviewer']}> · <t:{int(row['created_at'])}:R>\n{row['message'] or 'No message'}",
+                           inline=False)
+        await respond(interaction, embed=card)
 
     @outlast.command(description="Open or close applications for this season")
     @admin_only()

@@ -44,6 +44,22 @@ Add bad domains to `data/scam_domains.txt` (restart to reload).
 Run `/roles` and `/ticketpanel` where those panels belong. Add FAQ entries with `/faqadd`.
 Follow the Outlast setup below before publishing an application panel.
 
+## Finding commands
+
+Open `/help` for the full directory. Select a category for descriptions of community commands,
+staff tools, moderation, tickets, daily polls, Outlast applications or competition commands.
+Existing slash-command names still work. XP costs already rise by level (100, 155, 220, 295…).
+No XP migration is needed.
+
+## Ticket maintenance
+
+- `/tickets list` privately lists open tickets and interviews, 35 per page.
+- `/tickets refresh` reconciles missing, interrupted or already locked and archived tickets.
+- `/tickets reset confirm:RESET` locks and archives all tracked open tickets and interviews.
+  This keeps transcripts and database history. The displayed counter restarts at zero after a
+  successful reset. If Discord refuses any thread, numbering stays unchanged. Fix permissions
+  and retry. Rebuilding or restarting Aero never triggers the reset.
+
 ## Alert roles and channels
 
 Use numeric Discord IDs in the environment. Set each ping role to a dedicated, unprivileged role
@@ -81,7 +97,10 @@ After downtime Aero posts at most one overdue poll. Moving channels keeps the ne
   `Survival | Skyblock | Parkour`. The override survives restarts and failed sends.
 - `/poll unqueue` cancels the override. Automatic questions resume after a successful custom post.
 - `/poll status` shows the channel, latest poll, next attempt and any delivery issue.
-- `/poll pause` stops future posts. Use `/poll setup` to resume.
+- `/poll results` shows vote totals. `/poll end` closes voting early. Both default to the last
+  scheduled poll and accept an optional Aero poll message link, including an older overlapping vote.
+- `/poll end pause:True` also pauses future posts. Otherwise the daily schedule stays unchanged.
+- `/poll pause` stops future posts. Use `/poll resume` to continue in the saved channel.
 - Gemini receives the last six poll questions to avoid repeats. If the key is missing, the service fails
   or the output fails validation, Aero picks a built-in question. Votes and chat history stay out of the prompt.
 
@@ -92,6 +111,20 @@ Dismissal closes the card without adding an entry. Use `/faqremove` to remove an
 
 Use `/embed` for manual posts or supply a `brief` to send notes to Gemini. The draft is private.
 Select **Edit announcement**, review the text and submit the form to post in the chosen channel.
+
+## Gemini conversations and moderation searches
+
+Use `/gemini` in the configured bot channel. Reply directly to your own latest Aero answer within
+ten minutes for a contextual follow-up. Aero includes the previous question and answer in the next
+request. The normal AI cooldown applies. Other members cannot continue your session.
+
+Moderators can ask “Can you go through the server for swears?” in `/gemini` or as a follow-up
+in that channel. This triggers a local keyword check. No chat history goes to Gemini for this scan.
+Slash results are private. Follow-up results arrive by DM. If DMs are closed, use `/scan`.
+Use `/scan` to select profanity, scam links or both, an optional text channel, and 1–200 messages
+per channel (default 100). Aero checks up to 50 text channels readable by both parties, excludes
+threads and bot authors, and returns a count and up to 15 links. Scans have a one-minute server
+cooldown. They can miss matches or flag innocent messages and never apply moderation actions.
 
 ## Upgrading
 Back up the database and keep your existing environment settings. Restart Aero to sync slash commands.
@@ -113,6 +146,15 @@ Review any custom Discord command permissions after syncing.
   and displays the message in DMs and private status. A moderator cannot review their own application.
 - For existing cards without the interview button, use `/outlast review` to post an updated review.
   Use `/roles message:<ID>` to refresh the role panel in place.
+
+## Revisiting Outlast decisions
+
+**Open interview** comes first on new review cards and leaves the application undecided.
+For an existing card use `/outlast review` to post the new controls. Admins can use
+`/outlast reopen` with an applicant and a reason to return an accepted, denied or waitlisted
+application to pending. The applicant receives the reason. This frees an accepted player's spot
+and attempts to remove their contestant role. Eliminated players and participants in unresolved
+votes are protected. Staff can check the five latest decisions with `/outlast history`.
 
 ## Running an Outlast season
 1. Create a staff-only text channel. Deny View Channel to @everyone. Allow Aero and staff only.
@@ -159,7 +201,7 @@ Review any custom Discord command permissions after syncing.
 ```
 bot.py  config.py
 utils/  db, embeds, ui (errors), checks, helpers, gemini
-cogs/   youtube, outlast, faq_ai, leveling, roles, moderation, embeds, tickets, giveaways, onboarding, stats, polls, tiktok
+cogs/   youtube, outlast, faq_ai, leveling, roles, moderation, embeds, tickets, giveaways, onboarding, stats, polls, tiktok, scans, guide
 data/   rules, Outlast context, scam blocklist
 tests/  smoke_test.py
 ```
